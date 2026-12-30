@@ -115,14 +115,14 @@ o=$(dg PreToolUse xr builder f1); o=$(dg PostToolUseFailure xr builder f1); o=$(
 
 # Two dispatches arriving at the same moment: exactly one may pass.
 races=0
-for i in 1 2 3 4 5 6 7 8; do
+for i in $(seq 1 40); do
   ( dg PreToolUse "xs$i" builder r1 > "$COST_ROUTING_DATA/r1.$i" ) &
   ( dg PreToolUse "xs$i" grunt r2 > "$COST_ROUTING_DATA/r2.$i" ) &
   wait
   n=$(cat "$COST_ROUTING_DATA/r1.$i" "$COST_ROUTING_DATA/r2.$i" | grep -c '"deny"')
-  [ "$n" -eq 1 ] || races=$((races+1))
+  [ "$n" -eq 1 ] || { races=$((races+1)); echo "       run $i: denies=$n state=[$(ls "$COST_ROUTING_DATA/state/dispatch" | grep "^xs$i" | tr '\n' ' ')] markers=[$(ls "$COST_ROUTING_DATA/state/dispatch/xs$i" 2>&1 | tr '\n' ' ')]"; }
 done
-[ "$races" -eq 0 ] && { echo "  ok   simultaneous dispatches: exactly one passes, 8 of 8"; pass=$((pass+1)); } || { echo "  FAIL simultaneous dispatches both decided alike in $races of 8 runs"; fail=$((fail+1)); }
+[ "$races" -eq 0 ] && { echo "  ok   simultaneous dispatches: exactly one passes, 40 of 40"; pass=$((pass+1)); } || { echo "  FAIL simultaneous dispatches both decided alike in $races of 40 runs"; fail=$((fail+1)); }
 
 # An agent with no tools line inherits every tool, so it is a writer.
 AD=$(mktemp -d); printf -- '---\nname: helper\ndescription: x\n---\nbody\n' > "$AD/helper.md"
