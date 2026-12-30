@@ -43,6 +43,16 @@ o=$(dg PreToolUse x3 builder m1); o=$(dg PreToolUse x3 grunt m2)
 o=$(dg PreToolUse x4 builder n1); o=$(dg PreToolUse x4 grunt n2)
 echo "$o" | grep -q '"deny"' && { echo "  ok   an EMPTY manifest is not a decision"; pass=$((pass+1)); } || { echo "  FAIL empty manifest accepted: $o"; fail=$((fail+1)); }
 
+# A manifest that gives one file to two workers has not settled ownership. It must not
+# unlock the guard, and the denial must name the file.
+printf 'builder\tsrc/a.ts src/shared.ts\ngrunt\tsrc/b.ts src/shared.ts\n' > "$COST_ROUTING_DATA/state/dispatch/xo.manifest"
+o=$(dg PreToolUse xo builder v1); o=$(dg PreToolUse xo grunt v2)
+echo "$o" | grep -q '"deny"' && echo "$o" | grep -q 'src/shared.ts' && { echo "  ok   an overlapping manifest does not unlock the guard"; pass=$((pass+1)); } || { echo "  FAIL overlapping manifest accepted: $o"; fail=$((fail+1)); }
+# The same file repeated on ONE line is not an overlap, and comments are ignored.
+printf '# plan\nbuilder\tsrc/a.ts src/a.ts\ngrunt\tsrc/b.ts\n' > "$COST_ROUTING_DATA/state/dispatch/xp.manifest"
+o=$(dg PreToolUse xp builder y1); o=$(dg PreToolUse xp grunt y2)
+[ -z "$o" ] && { echo "  ok   a disjoint manifest with comments still unlocks it"; pass=$((pass+1)); } || { echo "  FAIL disjoint manifest rejected: $o"; fail=$((fail+1)); }
+
 # Fail OPEN on everything it cannot read.
 o=$(dg PreToolUse x5 builder f1); o=$(dg PreToolUse x5 no-such-agent f2)
 [ -z "$o" ] && { echo "  ok   unknown agent fails open"; pass=$((pass+1)); } || { echo "  FAIL blocked an unknown agent: $o"; fail=$((fail+1)); }
