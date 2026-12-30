@@ -1,6 +1,6 @@
 {
   "name": "cost-routing",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cuts Claude Code token spend: route each task to the cheapest model that can do it and keep the main session's context small.",
   "license": "MIT",
   "repository": "https://github.com/atabouraya/claude-code-cost-routing",

@@ -98,6 +98,53 @@ SK="$ROOT/skills/orchestrate/SKILL.md"
 grep -q '^name: orchestrate' "$SK" && grep -q '^description: ' "$SK" && { echo "  ok   skill declares name and description"; pass=$((pass+1)); } || { echo "  FAIL skill frontmatter incomplete"; fail=$((fail+1)); }
 grep -qi 'Do NOT use for a single edit' "$SK" && { echo "  ok   description excludes single edits"; pass=$((pass+1)); } || { echo "  FAIL description would over-trigger"; fail=$((fail+1)); }
 
+# --- background workers: "returned" only means "launched" ---------------------------
+# Claude Code reports a background worker's dispatch as finished the moment it starts.
+# The marker must survive that, and go only when the worker itself stops.
+o=$(dg PreToolUse xq builder b1)
+o=$(dg PostToolUse xq builder b1 ',"tool_response":{"status":"async_launched","agentId":"ag1"}')
+o=$(dg PreToolUse xq grunt b2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   a launched background writer still counts as running"; pass=$((pass+1)); } || { echo "  FAIL background writer forgotten at launch: $o"; fail=$((fail+1)); }
+printf '{"hook_event_name":"SubagentStop","session_id":"xq","agent_id":"ag1","agent_type":"builder"}' | "$H/dispatch-guard.sh"
+o=$(dg PreToolUse xq grunt b3)
+[ -z "$o" ] && { echo "  ok   the marker goes when that worker stops"; pass=$((pass+1)); } || { echo "  FAIL marker survived SubagentStop: $o"; fail=$((fail+1)); }
+
+# A dispatch that fails must not leave its marker behind.
+o=$(dg PreToolUse xr builder f1); o=$(dg PostToolUseFailure xr builder f1); o=$(dg PreToolUse xr grunt f2)
+[ -z "$o" ] && { echo "  ok   a failed dispatch frees the slot"; pass=$((pass+1)); } || { echo "  FAIL failed dispatch still blocks: $o"; fail=$((fail+1)); }
+
+# Two dispatches arriving at the same moment: exactly one may pass.
+races=0
+for i in $(seq 1 40); do
+  ( dg PreToolUse "xs$i" builder r1 > "$COST_ROUTING_DATA/r1.$i" ) &
+  ( dg PreToolUse "xs$i" grunt r2 > "$COST_ROUTING_DATA/r2.$i" ) &
+  wait
+  n=$(cat "$COST_ROUTING_DATA/r1.$i" "$COST_ROUTING_DATA/r2.$i" | grep -c '"deny"')
+  [ "$n" -eq 1 ] || { races=$((races+1)); echo "       run $i: denies=$n state=[$(ls "$COST_ROUTING_DATA/state/dispatch" | grep "^xs$i" | tr '\n' ' ')] markers=[$(ls "$COST_ROUTING_DATA/state/dispatch/xs$i" 2>&1 | tr '\n' ' ')]"; }
+done
+[ "$races" -eq 0 ] && { echo "  ok   simultaneous dispatches: exactly one passes, 40 of 40"; pass=$((pass+1)); } || { echo "  FAIL simultaneous dispatches both decided alike in $races of 40 runs"; fail=$((fail+1)); }
+
+# An agent with no tools line inherits every tool, so it is a writer.
+AD=$(mktemp -d); printf -- '---\nname: helper\ndescription: x\n---\nbody\n' > "$AD/helper.md"
+o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse xt helper h1); o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse xt helper h2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   an agent with no tools line is treated as a writer"; pass=$((pass+1)); } || { echo "  FAIL toolless agent treated as read-only: $o"; fail=$((fail+1)); }
+rm -rf "$AD"
+
+# The built-in general-purpose agent can edit and has no definition file.
+o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xu general-purpose g1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xu general-purpose g2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   two general-purpose agents are guarded"; pass=$((pass+1)); } || { echo "  FAIL general-purpose not guarded: $o"; fail=$((fail+1)); }
+
+# Ids become file names. A crafted or empty one must touch nothing.
+mkdir -p "$COST_ROUTING_DATA/state/dispatch/keep" && : > "$COST_ROUTING_DATA/state/dispatch/keep/m"
+o=$(dg PreToolUse '../../escape' builder e1); o=$(dg PreToolUse '' builder e2)
+[ -z "$o" ] && [ ! -e "$COST_ROUTING_DATA/escape" ] && [ ! -e "$COST_ROUTING_DATA/state/escape" ] && { echo "  ok   an unsafe session id is ignored"; pass=$((pass+1)); } || { echo "  FAIL unsafe session id was used"; fail=$((fail+1)); }
+printf '{"session_id":"","cwd":"/tmp"}' | "$H/session-ledger.sh"
+printf '{"session_id":"../keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
+[ -f "$COST_ROUTING_DATA/state/dispatch/keep/m" ] && { echo "  ok   session end with a bad id removes nothing"; pass=$((pass+1)); } || { echo "  FAIL session end removed another session's state"; fail=$((fail+1)); }
+: > "$COST_ROUTING_DATA/state/dispatch/keep.manifest"
+printf '{"session_id":"keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
+[ ! -e "$COST_ROUTING_DATA/state/dispatch/keep" ] && [ ! -e "$COST_ROUTING_DATA/state/dispatch/keep.manifest" ] && { echo "  ok   session end clears its own guard state"; pass=$((pass+1)); } || { echo "  FAIL own guard state left behind"; fail=$((fail+1)); }
+
 echo
 echo "=== script-candidate ==="
 # Builds hook JSON the same way t() does. $2 overrides the tool name.
@@ -216,7 +263,42 @@ mkjson 'node tool.js --api-key 9f3a2b7c1dee4455 --verbose' \
 if grep -q '9f3a2b7c1dee' "$LS3"; then bad "bare credential token reached the shape ledger"
 else ok "bare credential token stripped before the ledger"; fi
 
+# Arguments are never stored, quoted or not: a value can be a password.
+LV=$(newlog)
+scv() { mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LV" "$H/script-candidate.sh" >/dev/null; }
+scv 'curl -H x --token ghp_FAKEtoken123XYZ https://example.test/api'
+scv 'mysql -u bob -pFakeHunter2 mydb -e status'
+scv 'curl -u bob:FakePass9 https://example.test/a'
+scv "$(printf 'docker run --rm \\\n  -e API_KEY=FakeKey77 \\\n  ghp_FAKEbare image:tag')"
+scv "$(printf 'python3 -m tool --verbose --out x\nghp_FAKEsecondline')"
+scv "$(printf 'kubectl apply -f - <<EOF\napi_key: FakeKeyZZ\nEOF')"
+scv 'TOKEN=FakeEnv1 npm run build -- --prod'
+if [ ! -s "$LV" ]; then bad "value tests logged nothing, so they prove nothing"
+elif grep -qiE 'fake|ghp_|bob' "$LV"; then bad "an argument value reached the shape ledger: $(grep -iE 'fake|ghp_|bob' "$LV" | head -1 | cut -f3)"
+else ok "no argument value reaches the ledger ($(wc -l < "$LV" | tr -d ' ') shapes checked)"; fi
+if grep -q 'curl -H A --token A' "$LV" && grep -q 'npm run A --prod' "$LV"; then ok "program, subcommand and flag names are kept"
+else bad "shape lost its structure: $(cut -f3 "$LV" | head -3 | tr '\n' '|')"; fi
+perm=$(ls -l "$LV" | cut -c1-10)
+[ "$perm" = "-rw-------" ] && ok "the ledger is readable by its owner only" || bad "ledger permissions are $perm"
+
 rm -f $SC_LOGS 2>/dev/null
+
+echo
+echo "=== ctx-usage ==="
+U="$ROOT/bin/ctx-usage"; TD=$(mktemp -d)
+row() { printf '{"message":{"id":"%s","usage":{"input_tokens":%s,"cache_creation_input_tokens":0,"cache_read_input_tokens":%s,"output_tokens":%s}}}\n' "$1" "$2" "$3" "$4"; }
+{ row m1 10 100 1; row m1 10 100 5; row m2 10 200 5; row m2 10 200 5; row m2 10 200 5; } > "$TD/s.jsonl"
+out=$("$U" --file "$TD/s.jsonl")
+echo "$out" | grep -qE '^requests +: 2$' && ok "each response is counted once" || bad "responses double-counted: $(echo "$out" | grep requests)"
+echo "$out" | grep -qE '^cache_read *: 300 ' && ok "usage is taken once per response" || bad "usage summed per line: $(echo "$out" | grep cache_read)"
+mkdir -p "$TD/s/subagents"; { row w1 0 1000 0; row w1 0 1000 0; } > "$TD/s/subagents/agent-a.jsonl"
+out=$("$U" --file "$TD/s.jsonl")
+echo "$out" | grep -qE '^workers +: 1K +[(]1 worker' && ok "worker transcripts are counted" || bad "workers missing: $(echo "$out" | grep workers)"
+echo "$out" | grep -qE '^TOTAL +: 1K$' && ok "the total includes workers" || bad "total wrong: $(echo "$out" | grep TOTAL)"
+echo '{"type":"summary"}' > "$TD/empty.jsonl"
+out=$("$U" --file "$TD/empty.jsonl" 2>&1)
+echo "$out" | grep -q 'no usage recorded' && ! echo "$out" | grep -qiE 'unbound|division' && ok "a transcript with no usage is reported cleanly" || bad "empty transcript: $out"
+rm -rf "$TD"
 
 echo "================================"
 echo "  passed: $pass   failed: $fail"
