@@ -136,19 +136,19 @@ fi
 
 # ---- count and record under a lock --------------------------------------------------
 # Two dispatches sent in one message can reach this point at the same moment. Without
-# the lock both would count zero and both would pass.
+# the lock both would count zero and both would pass. The lock is a file created by
+# bash itself with noclobber, which is an exclusive create. `mkdir` is not used: on
+# some systems it reports success to both of two racing callers.
 LOCK="$DIR.lock"; GOT=0
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-  if mkdir "$LOCK" 2>/dev/null; then GOT=1; break; fi
+  if ( set -o noclobber; : > "$LOCK" ) 2>/dev/null; then GOT=1; break; fi
   sleep 0.05
 done
 if [ "$GOT" != 1 ]; then
   # Could not get it in two seconds. Clear it if it is stale, and carry on unlocked.
-  find "$LOCK" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
+  find "$LOCK" -maxdepth 0 -type f -mmin +1 -delete 2>/dev/null
 fi
-# Released by hand at each exit below, not by an EXIT trap: some bash versions run that
-# trap when a $(...) subshell ends, which would open the lock before the count is done.
-finish() { [ "$GOT" = 1 ] && rmdir "$LOCK" 2>/dev/null; exit 0; }
+finish() { [ "$GOT" = 1 ] && rm -f "$LOCK" 2>/dev/null; exit 0; }
 
 # One line per task: the worker, then the files it owns. A file listed under two
 # different lines is the very collision the manifest is meant to rule out, so such a
