@@ -108,6 +108,9 @@ Route to a model once judgment is genuinely required.
 **A session cannot change its own model mid-turn.** So the main session is the *router*:
 it keeps the judgment and hands executable work down. Routing happens at dispatch.
 
+The workers named below come from the plugin. Each is dispatched as
+`cost-routing:<name>`.
+
 Three questions, answered in a second, not deliberated:
 
 1. Is the acceptance criterion machine-checkable — test, compiler, linter, grep count?

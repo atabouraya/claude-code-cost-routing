@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hooks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          for f in hooks/*.sh bin/ctx-usage scripts/claude-preset tests/hook-tests.sh; do
+            bash -n "$f"
+          done
+
+      - name: JSON files parse
+        run: jq empty .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json
+
+      - name: Scripts are executable
+        run: |
+          for f in hooks/*.sh bin/ctx-usage scripts/claude-preset; do
+            test -x "$f" || { echo "not executable: $f"; exit 1; }
+          done
+
+      - name: Hook tests
+        run: bash tests/hook-tests.sh
+
+      - name: No personal paths
+        run: |
+          if grep -rnIE '/Users/[A-Za-z]|/home/[a-z]+/\.claude' --exclude-dir=.git --exclude-dir=tests --exclude-dir=.github .; then
+            echo "found a personal path"; exit 1
+          fi
