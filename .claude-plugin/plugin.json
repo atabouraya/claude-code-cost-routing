@@ -10,5 +10,9 @@
     "subagents",
     "hooks",
     "tokens"
-  ]
+  ],
+  "author": {
+    "name": "atabouraya",
+    "url": "https://github.com/atabouraya"
+  }
 }
