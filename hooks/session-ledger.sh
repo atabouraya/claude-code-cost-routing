@@ -6,7 +6,6 @@
 set -uo pipefail
 umask 077
 
-[ -n "${COST_ROUTING_LEDGER_OFF:-}" ] && exit 0
 DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
 
 IN=$(cat)
@@ -28,14 +27,15 @@ fi
 [ -z "$FINAL" ] || [ "$FINAL" = "null" ] && FINAL=0
 
 LEDGER="$DATA/telemetry/budget.jsonl"
-mkdir -p "$(dirname "$LEDGER")" 2>/dev/null || exit 0
+# COST_ROUTING_LEDGER_OFF stops the ledger line only; the clean-up below always runs.
+[ -z "${COST_ROUTING_LEDGER_OFF:-}" ] && mkdir -p "$(dirname "$LEDGER")" 2>/dev/null &&
 jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg sid "$SID" --arg cwd "$CWD" \
        --argjson final "${FINAL:-0}" --argjson size "${SIZE:-0}" \
   '{ts:$ts, event:"session_end", session:$sid, cwd:$cwd,
     final_context:$final, transcript_bytes:$size}' \
   >> "$LEDGER" 2>/dev/null
 
-chmod 600 "$LEDGER" 2>/dev/null
+[ -f "$LEDGER" ] && chmod 600 "$LEDGER" 2>/dev/null
 
 # The one-writer guard's state for this session is no longer needed. Only for a plain
 # id: an empty or odd value must never widen what gets removed.

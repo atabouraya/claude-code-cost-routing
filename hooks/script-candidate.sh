@@ -5,11 +5,10 @@
 # machine, and adds a note once when it crosses the threshold. Implements the
 # script-first rule: if you have done it twice, script it.
 #
-# What a shape keeps, and nothing else: the program name, one subcommand for a short
-# list of well-known tools, and the NAMES of flags. Every other argument, quoted or
-# not, becomes a placeholder. Only the first line of a command is looked at, and
-# anything after a here-document marker is dropped. This is deliberately coarse: an
-# argument can be a password, and a rule that tries to tell values apart will miss one.
+# A shape keeps the command word, the names of flags, and one subcommand from a fixed
+# list for well-known tools. The values of arguments are never written: an argument can
+# be a password, and a rule that tries to tell values apart will miss one. The scanner
+# below says exactly what is kept.
 #
 # Costs nothing in context until it fires, and fires at most twice per shape.
 #
@@ -36,51 +35,130 @@ case "$CMD" in
   *.claude/scripts/*|*ctx-usage*) exit 0 ;;
 esac
 
-# 1. First logical line only (lines ending in a backslash are joined).
-# 2. Drop everything from a here-document marker on.
-# 3. Quoted strings become Q, redirections are removed, separators get spaces.
-# 4. Tokens are then rebuilt one by one, keeping only what the header lists.
-SHAPE=$(printf '%s\n' "$CMD" \
-  | awk '{ buf = (buf == "" ? $0 : buf " " $0)
-           if (buf ~ /\\$/) { sub(/\\$/, "", buf); next }
-           print buf; done = 1; exit }
-         END { if (!done && buf != "") print buf }' \
-  | sed -E \
-      -e 's/<<.*$//' \
-      -e "s/'[^']*'/ Q /g" \
-      -e 's/"[^"]*"/ Q /g' \
-      -e 's/[0-9]*[<>]+&?[^ ;|&]*/ /g' \
-      -e 's/[|;&]+/ & /g' \
-  | awk '
-      function emit(w) { if (w == "A" && last == "A") return
-                         out = out (out == "" ? "" : " ") w; last = w }
-      BEGIN { n = split("git gh npm npx yarn pnpm docker kubectl cargo go brew pip pip3 make terraform aws gcloud az claude bundle pod adb flutter dart swift mvn dotnet helm apt apt-get systemctl gradle gradlew", s, " ")
-              for (i = 1; i <= n; i++) has_sub[s[i]] = 1 }
-      { n = split($0, t, /[[:space:]]+/); pos = 0; prog = ""
-        for (i = 1; i <= n; i++) {
-          w = t[i]; if (w == "") continue
-          if (w ~ /^[|;&]+$/) { emit(w); pos = 0; prog = ""; continue }
-          if (w == "Q") { emit(w); continue }
-          if (w ~ /^-/) {
-            if (w ~ /^--[A-Za-z][A-Za-z0-9-]*=/) sub(/=.*/, "=A", w)
-            else if (w ~ /^--[A-Za-z][A-Za-z0-9-]*$/) w = w
-            else if (w ~ /^-[0-9]+$/) w = "-N"
-            else if (w ~ /^-[A-Za-z][A-Za-z]?[A-Za-z]?[A-Za-z]?$/) w = w
-            else if (w ~ /^-[A-Za-z]/) w = substr(w, 1, 2) "A"
-            else w = "A"
-            emit(w); continue
-          }
-          if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { sub(/=.*/, "=A", w); emit(length(w) <= 42 ? w : "A"); continue }
-          pos++
-          if (pos == 1) {
-            sub(/^.*\//, "", w)
-            if (w ~ /^[A-Za-z0-9_.+-]+$/ && length(w) <= 30) { prog = w; emit(w) } else emit("A")
-            continue
-          }
-          if (pos == 2 && (prog in has_sub) && w ~ /^[a-z][a-z-]+$/ && length(w) <= 20) { emit(w); continue }
-          emit("A")
-        }
-        print out }')
+# The command is read by a small shell-aware scanner, not by pattern replacement:
+#   - quoted text ('..', "..", with escapes), $(..), `..` and <(..) are skipped as
+#     units, wherever they end ($'..' included), and a word that contains any of them
+#     is a value
+#   - an unclosed quote or substitution drops the rest of the command
+#   - scanning stops at the first unquoted newline, at a comment, and at a
+#     here-document or here-string marker
+#   - a redirection and its target are dropped
+# What is then written, and nothing else:
+#   - the command word of each command (its base name, if it looks like a name)
+#   - NAME= for an assignment placed before the command word
+#   - one subcommand, for well-known tools, if it is in the fixed list below
+#   - --long-flag names, and the first letter of a -short flag
+# Every other word becomes the placeholder A.
+SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
+  function flush() {
+    if (!has) return
+    if (skipnext) skipnext = 0
+    else { nt++; tw[nt] = w; tp[nt] = plain; tk[nt] = "w" }
+    has = 0; w = ""; plain = 1
+  }
+  function op(x) { flush(); nt++; tw[nt] = x; tk[nt] = "o" }
+  # Each skipper returns the index of the closing character, or n + 1 if unclosed.
+  function skip_sq(i,   k) { k = index(substr(s, i + 1), "\047"); return k ? i + k : n + 1 }
+  function skip_ansi(i,   j, ch) {   # $\047..\047 : a backslash escapes the next character
+    for (j = i + 1; j <= n; j++) { ch = substr(s, j, 1); if (ch == "\\") j++; else if (ch == "\047") return j }
+    return n + 1
+  }
+  function skip_bt(i,   j, ch) {
+    for (j = i + 1; j <= n; j++) { ch = substr(s, j, 1); if (ch == "\\") j++; else if (ch == "`") return j }
+    return n + 1
+  }
+  function skip_dq(i,   j, ch) {
+    for (j = i + 1; j <= n; j++) {
+      ch = substr(s, j, 1)
+      if (ch == "\\") j++
+      else if (ch == "\"") return j
+      else if (ch == "`") j = skip_bt(j)
+      else if (ch == "$" && substr(s, j + 1, 1) == "(") j = skip_par(j + 1)
+    }
+    return n + 1
+  }
+  function skip_par(i,   j, ch) {   # i is at the opening parenthesis
+    for (j = i + 1; j <= n; j++) {
+      ch = substr(s, j, 1)
+      if (ch == "\\") j++
+      else if (ch == ")") return j
+      else if (ch == "(") j = skip_par(j)
+      else if (ch == "$" && substr(s, j + 1, 1) == "\047") j = skip_ansi(j + 1)
+      else if (ch == "\047") j = skip_sq(j)
+      else if (ch == "\"") j = skip_dq(j)
+      else if (ch == "`") j = skip_bt(j)
+    }
+    return n + 1
+  }
+  function emit(x) { if (x == "A" && last == "A") return
+                     out = out (out == "" ? "" : " ") x; last = x }
+  BEGIN {
+    m = split("git gh npm npx yarn pnpm docker kubectl cargo go brew pip pip3 make terraform aws gcloud az claude bundle pod adb flutter dart swift mvn dotnet helm apt apt-get systemctl gradle gradlew", a, " ")
+    for (i = 1; i <= m; i++) has_sub[a[i]] = 1
+    m = split("add apply attach branch build bump checkout cherry-pick clean clone commit compose config create delete deploy describe diff exec fetch fmt get init inspect install lint list log login logout logs ls merge mod plan plugin pr pull push rebase release remove repo reset restart restore rm rollout run search show start stash status stop switch tag test uninstall update upgrade validate version view vet workflow api issue images ps", a, " ")
+    for (i = 1; i <= m; i++) vocab[a[i]] = 1
+  }
+  { s = s (NR > 1 ? "\n" : "") $0 }
+  END {
+    n = length(s); plain = 1
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1); d = substr(s, i + 1, 1)
+      if (c == "\\") { if (d == "\n") { i++; continue }; has = 1; plain = 0; i++ }
+      else if (c == "\047") { has = 1; plain = 0; i = skip_sq(i) }
+      else if (c == "\"") { has = 1; plain = 0; i = skip_dq(i) }
+      else if (c == "`") { has = 1; plain = 0; i = skip_bt(i) }
+      else if (c == "$") { has = 1; plain = 0
+                           if (d == "(") i = skip_par(i + 1); else if (d == "\047") i = skip_ansi(i + 1) }
+      else if (c == " " || c == "\t") flush()
+      else if (c == "\n") break
+      else if (c == "#" && !has) break
+      else if ((c == "<" || c == ">") && d == "(") { has = 1; plain = 0; i = skip_par(i + 1) }
+      else if (c == "<" && d == "<") break
+      else if (c == "<" || c == ">" || (c == "&" && d == ">")) {
+        if (has && plain && w ~ /^[0-9]+$/) { has = 0; w = "" } else flush()
+        while (i < n && substr(s, i + 1, 1) ~ /[>&]/) i++
+        skipnext = 1
+      }
+      else if (c == ";" || c == "|" || c == "&") {
+        x = c; while (i < n && substr(s, i + 1, 1) ~ /[;|&]/) { i++; x = x substr(s, i, 1) }
+        op(x)
+      }
+      else if (c == "(" || c == ")") op("")
+      else { has = 1; if (plain) w = w c }
+    }
+    if (i <= n + 1) flush()       # an unclosed quote or substitution: the open word is dropped
+
+    pos = 0; prog = ""
+    for (k = 1; k <= nt; k++) {
+      x = tw[k]
+      if (tk[k] == "o") { if (x != "") emit(x); pos = 0; prog = ""; continue }
+      if (pos == 0 && x ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+        sub(/=.*/, "", x); emit(length(x) <= 30 ? x "=A" : "A"); continue
+      }
+      if (!tp[k]) {               # part of the word was quoted or substituted
+        if (pos == 0) { pos = 1; emit("A"); continue }
+        if (x ~ /^--[A-Za-z][A-Za-z0-9-]*=/ && length(x) <= 42) { sub(/=.*/, "=A", x); emit(x) }
+        else if (x ~ /^-[A-Za-z]/) emit(substr(x, 1, 2) "A")
+        else emit("A")
+        continue
+      }
+      pos++
+      if (pos == 1) {
+        sub(/^.*\//, "", x)
+        if (x ~ /^[A-Za-z0-9_.+-]+$/ && length(x) <= 30) { prog = x; emit(x) } else emit("A")
+        continue
+      }
+      if (x == "--") emit(x)
+      else if (x ~ /^--[A-Za-z][A-Za-z0-9-]*$/ && length(x) <= 32) emit(x)
+      else if (x ~ /^--[A-Za-z][A-Za-z0-9-]*=/ && length(x) - length(substr(x, index(x, "="))) <= 32) { sub(/=.*/, "=A", x); emit(x) }
+      else if (x ~ /^-[0-9]+$/) emit("-N")
+      else if (x ~ /^-[A-Za-z]$/) emit(x)
+      else if (x ~ /^-[A-Za-z]/) emit(substr(x, 1, 2) "A")
+      else if (pos == 2 && (prog in has_sub) && (x in vocab)) emit(x)
+      else emit("A")
+    }
+    print out
+  }')
 
 [ -z "$SHAPE" ] && exit 0
 
@@ -89,7 +167,7 @@ HEAD=${SHAPE%% *}
 case "$HEAD" in
   cd|ls|pwd|echo|clear|which|command|true|false|exit|printf|wc|file|date|whoami) exit 0 ;;
 esac
-[ "${#SHAPE}" -lt 12 ] && exit 0
+[ "${#SHAPE}" -lt 8 ] && exit 0
 case "$SHAPE" in *' '*) ;; *) exit 0 ;; esac   # single token, nothing to script
 
 HASH=$(printf '%s' "$SHAPE" | shasum -a 256 2>/dev/null | cut -c1-12)
