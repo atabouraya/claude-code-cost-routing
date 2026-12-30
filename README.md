@@ -64,6 +64,30 @@ for unpinned subagents. In `settings.json`:
 { "model": "opus", "env": { "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet" } }
 ```
 
+## Changing or overriding the rules
+
+The rules are plain text that Claude is asked to follow. Nothing enforces them, so you
+change behaviour by changing the text.
+
+- **Edit your copy.** The file you copied is yours. Delete a section, change the three
+  routing questions, or reword anything. Plugin updates never touch your copy, so compare
+  it with [rules/cost-routing.md](rules/cost-routing.md) after an update if you want the
+  new wording.
+- **Override for one project.** Write the different rule in that project's `CLAUDE.md`.
+  The rules file tells Claude that a project's own instructions win. For example:
+
+  ```
+  In this repo, use builder for all edits, including mechanical ones.
+  ```
+
+- **Override for one request.** Say it in your message ("use Opus for this", "do this
+  yourself, no workers"). Your message outranks the rules file.
+- **Change a worker.** Workers are dispatched as `cost-routing:<name>`. To change one's
+  model or tools, copy its file from [agents/](agents/) into your project's
+  `.claude/agents/` or your own `~/.claude/agents/`, edit it, and name that worker in
+  your rules. Editing the installed plugin's copy works until the next update replaces it.
+- **Turn a hook off.** Use the variables under [Settings](#settings).
+
 ## Measuring
 
 `ctx-usage` reads the transcripts Claude Code keeps on disk. It reports tokens, not money.
