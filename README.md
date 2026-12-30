@@ -41,9 +41,9 @@ flowchart TD
     P -- No --> P2["Stay on Opus"]
 ```
 
-[docs/setup-decision-tree.html](docs/setup-decision-tree.html) is the full version, with
-the meaning of each question, examples and the exact rule behind it. GitHub shows that
-file as source, so download it and open it in a browser.
+The [full interactive version](https://atabouraya.github.io/claude-code-cost-routing/setup-decision-tree.html)
+adds the meaning of each question, examples and the exact rule behind it. Its source is
+[docs/setup-decision-tree.html](docs/setup-decision-tree.html).
 
 ## Without this plugin: what Claude Code does by default
 
