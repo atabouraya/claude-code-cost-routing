@@ -165,7 +165,7 @@ echo "$o" | grep -q '"deny"' && gok "two forks are guarded" || gbad "forks not g
 AD=$(mktemp -d)
 printf -- '---\nname: lister\ntools:\n  - Read\n  - Edit\n---\nbody\n' > "$AD/lister.md"
 printf -- '---\nname: reader\ntools:\n  - Read\n  - Grep\n---\nbody\n' > "$AD/reader.md"
-printf -- '---\nname: denied\ndisallowedTools: Edit, Write\n---\nbody\n' > "$AD/denied.md"
+printf -- '---\nname: denied\ndisallowedTools: Edit, Write, NotebookEdit\n---\nbody\n' > "$AD/denied.md"
 printf -- '---\nname: half\ndisallowedTools: Write\n---\nbody\n' > "$AD/half.md"
 printf -- '---\nname: half2\ndisallowedTools: Edit\n---\nbody\n' > "$AD/half2.md"
 printf -- '---\nname: blank\ntools:\ndescription: x\n---\nbody\n' > "$AD/blank.md"
@@ -173,7 +173,7 @@ printf -- '---\nname: todo\ntools: Read, TodoWrite\n---\nEdit Write in the body\
 two() { o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t1); COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t2; }
 two y3 lister | grep -q '"deny"' && gok "a tools list that includes Edit is a writer" || gbad "list-form tools read as read-only"
 [ -z "$(two y4 reader)" ] && gok "a tools list without editing tools is read-only" || gbad "read-only list blocked"
-[ -z "$(two y5 denied)" ] && gok "an agent that gives up Edit and Write is read-only" || gbad "disallowedTools ignored"
+[ -z "$(two y5 denied)" ] && gok "an agent that gives up Edit, Write and NotebookEdit is read-only" || gbad "disallowedTools ignored"
 two y6 half | grep -q '"deny"' && gok "giving up only Write still leaves a writer" || gbad "half-denied agent read as read-only"
 two y6b half2 | grep -q '"deny"' && gok "giving up only Edit still leaves a writer" || gbad "Edit-only denial read as read-only"
 two y6c blank | grep -q '"deny"' && gok "an empty tools entry inherits every tool" || gbad "empty tools read as read-only"
@@ -230,7 +230,7 @@ def flow1.md '---\nname: flow1\ntools: [Read, Grep]\n---\n'
 def never.md '---\nname: never\ntools: Read, Edit\nconcurrency: parallel-never\n---\n'
 def par.md '---\nname: par\ntools: Read, Write\nconcurrency: "parallel"  # output only\n---\n'
 def flat.md '---\nname: flat\ntools:\n- Read\n- Grep\n---\n'
-def flatdis.md '---\nname: flatdis\ndisallowedTools:\n- Edit\n- Write\n---\n'
+def flatdis.md '---\nname: flatdis\ndisallowedTools:\n- Edit\n- Write\n- NotebookEdit\n---\n'
 def note.md '---\nname: note\ntools: Read, Grep # no Edit here\n---\n'
 def mcp.md '---\nname: mcp\ntools: Read, mcp__jira__*\n---\n'
 def minus.md '---\nname: minus\ntools: Read, Edit, Write\ndisallowedTools: Edit, Write\n---\n'
@@ -260,10 +260,10 @@ is_reader z7 flow1 "a [..] list without editing tools"
 is_editor z8 never "concurrency: parallel-never is not parallel"
 is_reader z9 par "concurrency: \"parallel\" with a comment"
 is_reader z10 flat "an unindented list without editing tools"
-is_reader z11 flatdis "Edit and Write given up in an unindented list"
+is_reader z11 flatdis "the three editing tools given up in an unindented list"
 is_reader z12 note "a comment after the tools that mentions Edit"
 is_reader z13 mcp "a tool name that merely contains *"
-is_reader z14 minus "editing tools listed, then given up"
+is_editor z14 minus "editing tools listed and also given up (not a form the guard accepts)"
 is_editor z15 star "tools: \"*\""
 is_editor z16 nb "NotebookEdit"
 is_editor z17 multi "MultiEdit"
@@ -278,6 +278,105 @@ is_reader z25 trailread "a read-only definition with spaces after ---"
 is_editor z26 nofm2 "a --- that closes frontmatter which never opened"
 is_reader z27 commentread "a comment and a blank line inside a read-only list"
 is_editor z28 odd2 "a line under tools that is not a list item"
+# Fourth round: only exact forms prove an agent read-only.
+def cont.md '---\nname: cont\ntools: Read, Grep,\n  Edit, Write\n---\n'
+def cont2.md '---\nname: cont2\ntools: Read, Grep\n  Edit\n---\n'
+def spaced.md '---\nname: spaced\ntools: Read Grep Edit Write\n---\n'
+def semi.md '---\nname: semi\ntools: Read; Edit\n---\n'
+def dashsp.md '---\nname: dashsp\ntools:\n  - Read Edit\n---\n'
+def capkey.md '---\nname: capkey\nTools: Read\n---\n'
+def lowdis.md '---\nname: lowdis\ndisallowedtools: Edit, Write, NotebookEdit\n---\n'
+def lowtool.md '---\nname: lowtool\ndisallowedTools: edit, write, notebookedit\n---\n'
+def twodis.md '---\nname: twodis\ndisallowedTools: Edit, Write\n---\n'
+def alias.md '---\nname: alias\ntools: *e\n---\n'
+def qkey.md '---\nname: qkey\ntools: Read\n"tools": Edit\n---\n'
+def dupkey.md '---\nname: dupkey\ntools: Read\ntools: Read\n---\n'
+def esc.md '---\nname: esc\ntools: "E\\x64it"\n---\n'
+def nul.md '---\nname: nul\ntools: null\n---\n'
+def unknown.md '---\nname: unknown\ntools: Read, SomeNewTool\n---\n'
+def lowread.md '---\nname: lowread\ntools: read, grep\n---\n'
+def nn-file.md '---\nname: notename # the deploy agent\ntools: Read, Edit\n---\n'
+def qn-file.md '---\nname: "qname"\ntools: Read, Edit\n---\n'
+def twin-a.md '---\nname: twin\ntools: Read\n---\n'
+def twin-b.md '---\nname: twin\ntools: Read, Edit\n---\n'
+def shadow.md '---\nname: something-else\ntools: Read, Edit\n---\n'
+def body.md '---\nname: carrier\ntools: Read, Edit\n---\nThis text mentions\nname: bodyname\n'
+def space.md '---\nname: Deploy Bot\ntools: Read, Edit\n---\n'
+def mcpok.md '---\nname: mcpok\ntools: Read, mcp__jira__get_issue, mcp__figma__*, Bash(git log *, git show *)\n---\n'
+def allsafe.md '---\nname: allsafe\ndescription: |\n  several lines\n  of description: with a colon\ntools: Read, Grep, Glob, Bash, LSP, WebFetch\nmodel: opus\n---\n'
+ln -s "$AD/renamed-file.md" "$AD/linked.md" 2>/dev/null
+mkdir -p "$AD/real-elsewhere"; printf -- '---\nname: viadir\ntools: Read, Write\n---\n' > "$AD/real-elsewhere/v.md"
+mkdir -p "$AD/outer"; ln -s "$AD/real-elsewhere" "$AD/outer/linkdir" 2>/dev/null
+is_editor z60 cont "tools continued on an indented line after a trailing comma"
+is_editor z61 cont2 "an indented line after a tools value"
+is_editor z62 spaced "tools separated by spaces"
+is_editor z63 semi "tools separated by a semicolon"
+is_editor z64 dashsp "two tools on one list line"
+is_editor z65 capkey "the key spelled Tools"
+is_editor z66 lowdis "the key spelled disallowedtools"
+is_editor z67 lowtool "given-up tools in lower case"
+is_editor z68 twodis "only Edit and Write given up, NotebookEdit kept"
+is_editor z69 alias "a YAML alias as the tools value"
+is_editor z70 qkey "a second, quoted tools key"
+is_editor z71 dupkey "the tools key given twice"
+is_editor z72 esc "a tool name written with an escape"
+is_editor z73 nul "tools: null"
+is_editor z74 unknown "a tool the guard does not know"
+is_editor z75 lowread "tool names in lower case"
+is_editor z76 notename "a name line with a comment"
+is_editor z77 qname "a quoted name"
+is_editor z78 twin "two definitions of one name, one of which edits"
+is_editor z79 shadow "a file named for the agent whose name line says otherwise"
+is_editor z80 bodyname "a name line in the body of another definition"
+is_editor z81 "Deploy Bot" "a name with a space"
+is_editor z82 REALNAME "a name in another case"
+is_editor z83 linked "a symlinked definition file"
+is_editor z84 viadir "a definition inside a symlinked folder"
+def paren.md '---\nname: paren\ntools: Read(a) Edit\n---\n'
+def noedit.md '---\nname: noedit\ndisallowedTools: Write, NotebookEdit\n---\n'
+def nowrite.md '---\nname: nowrite\ndisallowedTools: Edit, NotebookEdit\n---\n'
+def serial.md '---\nname: serial\ntools: Read, Grep\nconcurrency: serial\n---\n'
+def serialw.md '---\nname: serialw\ntools: Read, Edit\nconcurrency: serial\n---\n'
+is_editor z97 paren "a second tool after a pattern"
+is_editor z98 noedit "Edit not given up"
+is_editor z99 nowrite "Write not given up"
+is_editor z100 serialw "an editor with another concurrency value"
+is_reader z101 serial "a read-only agent with another concurrency value"
+is_reader z85 mcpok "MCP tools and a pattern with a comma"
+is_reader z86 allsafe "a long read-only definition with a multi-line description"
+iso() { printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"%s","tool_input":{"subagent_type":"builder","isolation":"worktree"}}' "$1" "$2" | "$H/dispatch-guard.sh"; }
+o=$(dg PreToolUse z87 builder i1); o=$(iso z87 i2)
+[ -z "$o" ] && gok "an editor given its own worktree is not blocked" || gbad "worktree-isolated editor blocked: $o"
+o=$(dg PreToolUse z87 grunt i3)
+echo "$o" | grep -q '"deny"' && gok "and it does not free the slot for the others" || gbad "worktree dispatch freed the slot"
+o=$(dg PreToolUse z88 claude c1); o=$(dg PreToolUse z88 General-Purpose c2)
+echo "$o" | grep -q '"deny"' && gok "the built-in agents count as editors, in any case" || gbad "built-in agents not guarded: $o"
+o=$(COST_ROUTING_DISPATCH_TTL=0 dg PreToolUse z89 builder t1)
+touch -t "$(date -v-3H +%Y%m%d%H%M 2>/dev/null || date -d '3 hours ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/z89/t1"
+o=$(COST_ROUTING_DISPATCH_TTL=0 dg PreToolUse z89 grunt t2)
+echo "$o" | grep -q '"deny"' && gok "a limit of 0 never drops a marker" || gbad "limit 0 dropped a marker"
+
+# Definitions are looked up in the project, the personal folder and the plugin.
+PJ=$(mktemp -d); mkdir -p "$PJ/proj/.claude/agents/team" "$PJ/home/agents"
+printf -- '---\nname: projwriter\ntools: Read, Edit\n---\n' > "$PJ/proj/.claude/agents/team/pw.md"
+printf -- '---\nname: homewriter\ntools: Read, Write\n---\n' > "$PJ/home/agents/hw.md"
+printf -- '---\nname: both\ntools: Read\n---\n' > "$PJ/proj/.claude/agents/both.md"
+printf -- '---\nname: both\ntools: Read, Edit\n---\n' > "$PJ/home/agents/both.md"
+real() { o=$(COST_ROUTING_AGENT_DIR= CLAUDE_PROJECT_DIR="$PJ/proj" CLAUDE_CONFIG_DIR="$PJ/home" COST_ROUTING_DATA="$COST_ROUTING_DATA" dg PreToolUse "$1" "$2" r1)
+         COST_ROUTING_AGENT_DIR= CLAUDE_PROJECT_DIR="$PJ/proj" CLAUDE_CONFIG_DIR="$PJ/home" COST_ROUTING_DATA="$COST_ROUTING_DATA" dg PreToolUse "$1" "$2" r2; }
+real z90 projwriter | grep -q '"deny"' && gok "a project agent is found" || gbad "project agent not found"
+real z91 homewriter | grep -q '"deny"' && gok "a personal agent is found" || gbad "personal agent not found"
+real z92 both | grep -q '"deny"' && gok "a read-only project agent does not hide a personal editor of the same name" || gbad "project definition hid the personal editor"
+real z93 cost-routing:builder | grep -q '"deny"' && gok "a plugin agent is found from the plugin folder" || gbad "plugin agent not found"
+[ -z "$(real z94 cost-routing:scout)" ] && gok "a read-only plugin agent is let through" || gbad "plugin scout blocked"
+[ -z "$(real z95 cost-routing:projwriter)" ] && gok "a plugin-prefixed name is not looked up in the project" || gbad "plugin prefix searched the project"
+[ -z "$(real z96 otherplugin:projwriter)" ] && gok "another plugin's agent is let through" || gbad "other plugin's agent blocked"
+rm -rf "$PJ"
+
+# Every agent this plugin ships is read as intended.
+for a in scout architect oracle; do [ -z "$(real "zs$a" "cost-routing:$a")" ] && gok "$a is read-only" || gbad "$a is blocked as an editor"; done
+[ -z "$(real zsdigest cost-routing:digest)" ] && gok "digest is parallel" || gbad "digest is blocked"
+for a in grunt builder; do real "zs$a" "cost-routing:$a" | grep -q '"deny"' && gok "$a is an editor" || gbad "$a is not guarded"; done
 rm -rf "$AD"
 
 # Manifests are read strictly, and one that cannot be read exactly does not unlock.
@@ -293,6 +392,24 @@ m_denies z36 'builder /abs/src/a.ts\ngrunt src/b.ts\n' "an absolute path"
 m_denies z37 'builder src/../a.ts\ngrunt src/b.ts\n' "a path with .."
 m_denies z38 'builder src/*.ts\ngrunt lib/b.ts\n' "a pattern"
 m_denies z39 'builder .\ngrunt lib/b.ts\n' "the whole project"
+m_denies z45 'builder src/a.ts,src/b.ts\ngrunt src/b.ts\n' "two paths joined by a comma"
+m_denies z46 'builder src/a.ts;src/b.ts\ngrunt src/b.ts\n' "two paths joined by a semicolon"
+m_denies z47 'builder src/A.ts\ngrunt src/a.ts\n' "the same file in another case"
+m_denies z48 'builder src/a.ts:1-50\ngrunt src/a.ts:51-99\n' "line ranges of one file"
+m_denies z49 'builder "src/a.ts"\ngrunt src/a.ts\n' "a quoted path"
+m_denies z49b 'builder `src/a.ts`\ngrunt src/a.ts\n' "a backticked path"
+m_denies z49c 'builder $PWD/src/a.ts\ngrunt src/a.ts\n' "a path with a variable"
+m_denies z49d 'src/a.ts\nsrc/a.ts lib/b.ts\n' "lines with no worker column"
+m_denies z49e 'builder src/a.ts\ngrunt\n' "a line that names no file"
+m_denies z49f 'builder src/a\xc2\xa0b.ts\ngrunt src/c.ts\n' "a no-break space"
+m_denies z49g 'builder src/caf\xc3\xa9.ts\ngrunt src/c.ts\n' "a non-ASCII path"
+m_denies z49h 'builder src/a.ts\rgrunt src/a.ts\n' "a lone carriage return"
+m_denies z49i '| builder | src/a.ts |\n| grunt | src/b.ts |\n' "a Markdown table"
+m_denies z49j 'builder ~/src/a.ts\ngrunt src/b.ts\n' "a home-relative path"
+big=$(awk 'BEGIN { printf "builder"; for (i = 1; i <= 501; i++) printf " f%d.ts", i; printf "\\ngrunt g.ts\\n" }')
+m_denies z49k "$big" "more than 500 paths"
+m_denies z49l 'src/a.ts lib/x.ts\nsrc/b.ts lib/y.ts\n' "lines that start with a path, not a worker"
+m_opens z49m 'builder src/a.ts\r\ngrunt src/b.ts\r\n' "a manifest with Windows line endings"
 m_opens z40 'builder src/a.ts, src/b.ts\ngrunt src/c.ts lib/\n# note\n' "disjoint files with commas and a comment"
 m_opens z41 'builder src/ab.ts\ngrunt src/a.ts src/abc\n' "names that only share a prefix"
 m_opens z41b 'builder src/a\ngrunt src/ab.ts\n' "a folder and a file that only starts with its name"
@@ -312,6 +429,30 @@ o=$(dg PreToolUse z51 builder d1); o=$(dg PreToolUse z51 builder d1)
 [ -z "$o" ] && gok "a repeated event for the same dispatch does not block itself" || gbad "duplicate event denied itself: $o"
 o=$(dg PreToolUse z51 grunt d2)
 echo "$o" | grep -q '"deny"' && gok "and the slot is still taken for another dispatch" || gbad "duplicate event freed the slot"
+
+# A stop and a launch report arriving together must not leave a marker behind.
+left=0
+for i in $(seq 1 30); do
+  o=$(dg PreToolUse "zr$i" builder k1)
+  ( dg PostToolUse "zr$i" builder k1 ',"tool_response":{"status":"async_launched","agentId":"rw"}' ) &
+  ( printf '{"hook_event_name":"SubagentStop","session_id":"zr%s","agent_id":"rw"}' "$i" | "$H/dispatch-guard.sh" ) &
+  wait
+  [ -z "$(ls "$COST_ROUTING_DATA/state/dispatch/zr$i" | grep -v '^d-')" ] || left=$((left+1))
+done
+[ "$left" -eq 0 ] && gok "a stop racing its launch report leaves no marker, 30 of 30" || gbad "stop/launch race left a marker in $left of 30 runs"
+
+# The stop and the launch report both wait for the lock before touching the markers.
+SD="$COST_ROUTING_DATA/state/dispatch"
+o=$(dg PreToolUse zl1 builder k1); : > "$SD/zl1.lock"
+( dg PostToolUse zl1 builder k1 ',"tool_response":{"status":"async_launched","agentId":"lw"}' ) & sleep 0.4
+[ -f "$SD/zl1/k1" ] && [ ! -f "$SD/zl1/a-lw" ] && gok "a launch report waits for the lock" || gbad "launch report did not wait for the lock"
+rm -f "$SD/zl1.lock"; wait
+[ -f "$SD/zl1/a-lw" ] && gok "and carries on once it is free" || gbad "launch report lost after the lock was freed"
+: > "$SD/zl1.lock"
+( printf '{"hook_event_name":"SubagentStop","session_id":"zl1","agent_id":"lw"}' | "$H/dispatch-guard.sh" ) & sleep 0.4
+[ -f "$SD/zl1/a-lw" ] && gok "a stop waits for the lock" || gbad "stop did not wait for the lock"
+rm -f "$SD/zl1.lock"; wait
+[ ! -f "$SD/zl1/a-lw" ] && gok "and carries on once it is free" || gbad "stop lost after the lock was freed"
 
 # hooks.json must register every event the guard relies on.
 hj="$ROOT/hooks/hooks.json"
@@ -558,6 +699,15 @@ LN=$(newlog); note=""
 for k in 1 2 3; do note=$(mkjson "mytool --alpha --beta $S 'x; $S y'" | COST_ROUTING_SHAPE_LOG="$LN" "$H/script-candidate.sh"); done
 echo "$note" | grep -q 'SCRIPT CANDIDATE' && ! echo "$note" | grep -q 'Zq9' && ! echo "$note" | grep -q -- '--alpha' && ok "the note carries the label and fingerprint only" || bad "note text: $note"
 
+# Housekeeping of the ledger.
+LT=$(newlog)
+for k in $(seq 1 30); do mkjson "mytool --opt$k --alpha value" | COST_ROUTING_SHAPE_MAXLINES=20 COST_ROUTING_SHAPE_LOG="$LT" "$H/script-candidate.sh" >/dev/null; done
+[ "$(wc -l < "$LT" | tr -d ' ')" -le 20 ] && ok "the ledger is trimmed at its line limit" || bad "ledger not trimmed: $(wc -l < "$LT") lines"
+LC=$(newlog); long=$(awk 'BEGIN { for (i = 1; i <= 300; i++) printf "git status | "; printf "git status" }')
+mkjson "$long" | COST_ROUTING_SHAPE_LOG="$LC" "$H/script-candidate.sh" >/dev/null
+[ -s "$LC" ] && [ "$(cut -f3 "$LC" | wc -c | tr -d ' ')" -le 200 ] && ok "a very long label is capped" || bad "label length: $(cut -f3 "$LC" | wc -c)"
+[ "$(COST_ROUTING_DATA="$SCD/dflt" COST_ROUTING_SHAPE_LOG= bash -c 'printf "%s" "$0" | "$1" >/dev/null; ls "$COST_ROUTING_DATA/telemetry"' "$(mkjson 'mytool --alpha --beta x')" "$H/script-candidate.sh" 2>&1)" = "shapes-v2.tsv" ] && ok "the default ledger file is shapes-v2.tsv" || bad "default ledger file name"
+
 # Random input: bytes drawn from shell punctuation, letters and a marker, with no
 # structure at all. Whatever the scanner makes of them, every word written must be in
 # the word file.
@@ -617,6 +767,9 @@ row p1 0 900 100 > "$TD/cfg/projects/-Users-someone-proj/aaaa.jsonl"
 row p2 0 9000 0 > "$TD/cfg/projects/-Users-someone-proj/aaaa/subagents/agent-x.jsonl"
 out=$(CLAUDE_CONFIG_DIR="$TD/cfg" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
 echo "$out" | grep -E '^10K ' | grep -q ' 10\.00%' && ok "the listing totals workers and keeps OUT% to the main session" || bad "listing: $(echo "$out" | sed -n '3p')"
+mkdir -p "$TD/cfg/projects/-Users-someone-other"; row o1 0 500 5 > "$TD/cfg/projects/-Users-someone-other/bbbb.jsonl"
+out=$(CLAUDE_CONFIG_DIR="$TD/cfg" COST_ROUTING_DATA="$TD/data" "$U" other 2>&1)
+echo "$out" | grep -q 'bbbb' && ! echo "$out" | grep -q 'aaaa' && ok "a project filter lists only matching projects" || bad "project filter: $out"
 out=$(CLAUDE_CONFIG_DIR="$TD/none" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
 echo "$out" | grep -qiE 'no such|division|unbound' && bad "no transcripts: $out" || ok "no transcripts at all prints no error"
 { row q1 0 150000 5; printf '{"message":{"id":"syn","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}\n'; } > "$TD/syn.jsonl"
@@ -626,9 +779,11 @@ mkdir -p "$TD/data/telemetry"
 { echo '{"ts":"2026-01-01T00:00:00Z","event":"session_end","final_context":111,"transcript_bytes":2048,"cwd":"/one"}'; echo '{"ts":"broken'; echo '{"ts":"2026-01-02T00:00:00Z","event":"session_end","final_context":222,"transcript_bytes":4096,"cwd":"/two"}'; } > "$TD/data/telemetry/budget.jsonl"
 out=$(COST_ROUTING_DATA="$TD/data" "$U" --ledger 2>&1)
 echo "$out" | grep -q '/one' && echo "$out" | grep -q '/two' && ! echo "$out" | grep -qi 'error' && ok "a broken ledger line does not hide the others" || bad "ledger listing: $out"
-printf '2026-01-01T00:00:00Z\tabcdef012345\tgit commit\n2026-01-01T00:00:01Z\tabcdef012345\tgit commit\n2026-01-01T00:00:02Z\t0123456789ab\t_\n' > "$TD/data/telemetry/shapes.tsv"
+printf '2026-01-01T00:00:00Z\tabcdef012345\tgit commit\n2026-01-01T00:00:01Z\tabcdef012345\tgit commit\n2026-01-01T00:00:02Z\t0123456789ab\t_\n' > "$TD/data/telemetry/shapes-v2.tsv"
 out=$(COST_ROUTING_DATA="$TD/data" "$U" --shapes 2>&1)
 echo "$out" | grep -E '^ +2 ' | grep -q 'abcdef012345  git commit' && ok "the shapes listing groups by fingerprint" || bad "shapes listing: $out"
+out=$(COST_ROUTING_DATA="$TD/data" "$U" --shapes 0 2>&1)
+echo "$out" | grep -qi 'illegal\|invalid\|error' && bad "--shapes 0: $out" || ok "--shapes with a bad count prints no error"
 rm -rf "$TD"
 
 echo "================================"

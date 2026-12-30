@@ -9,8 +9,13 @@
 # session has recorded a file-ownership manifest saying who owns what. Writing that
 # manifest is what the `orchestrate` skill does before it fans out.
 #
-# It never blocks a read-only worker (scout, architect, oracle), however many run at
-# once, nor one that declares `concurrency: parallel` (digest).
+# How it decides, in one sentence each:
+#   - An agent is an EDITOR unless a definition is found for it and every definition
+#     found proves otherwise, in one of the exact forms listed further down. Anything
+#     else in a definition (an unknown tool, another spelling, another layout) makes it
+#     an editor.
+#   - A manifest unlocks the guard only if every line is in the exact form listed
+#     further down and no file or folder is owned twice. Anything else is refused.
 #
 # Events it handles:
 #   PreToolUse          decide, and leave a marker for a worker that can edit
@@ -20,13 +25,15 @@
 #   SubagentStop        a worker finished: drop its marker
 #   PostToolUseFailure  the dispatch failed: drop its marker
 #
-# FAILS OPEN on everything it cannot read: an unknown agent, an unreadable definition,
-# a missing state dir, bad JSON, a lock it cannot get. A guard that cannot read its
-# inputs must not be the reason a dispatch fails.
+# It fails OPEN, saying nothing, when it cannot do its own bookkeeping: bad JSON, a
+# missing state folder, an id that is not a plain id, a lock it cannot get. It does not
+# fail open on a definition or a manifest it cannot read: those count as an editor and
+# as no manifest.
 #
-# Tune with: COST_ROUTING_DISPATCH_TTL, COST_ROUTING_DISPATCH_OFF
+# Tune with: COST_ROUTING_DISPATCH_TTL, COST_ROUTING_WORKER_TTL, COST_ROUTING_DISPATCH_OFF
 set -uo pipefail
 umask 077
+export LC_ALL=C
 
 [ -n "${COST_ROUTING_DISPATCH_OFF:-}" ] && exit 0
 
@@ -47,7 +54,8 @@ IN=$(cat)
 EVENT=$(printf '%s' "$IN" | jq -r '.hook_event_name // ""' 2>/dev/null) || exit 0
 SID=$(printf '%s' "$IN" | jq -r '.session_id // ""' 2>/dev/null) || exit 0
 TUID=$(printf '%s' "$IN" | jq -r '.tool_use_id // ""' 2>/dev/null) || exit 0
-TYPE=$(printf '%s' "$IN" | jq -r '.tool_input.subagent_type // ""' 2>/dev/null) || exit 0
+TYPE=$(printf '%s' "$IN" | jq -r '.tool_input.subagent_type? // ""' 2>/dev/null) || exit 0
+ISOLATION=$(printf '%s' "$IN" | jq -r '.tool_input.isolation? // ""' 2>/dev/null) || ISOLATION=""
 
 # These values become file names. Anything but a plain id is refused, so an empty or
 # crafted value can never point outside this session's own state.
@@ -59,16 +67,35 @@ DIR="$DATA/state/dispatch/$SID"
 MANIFEST="$DATA/state/dispatch/$SID.manifest"
 mkdir -p "$DIR" 2>/dev/null || exit 0
 
+# ---- the lock ------------------------------------------------------------------------
+# Every read-then-write of the markers happens under it. Two dispatches sent in one
+# message reach the count at the same moment, and a worker's stop can arrive while its
+# launch report is being handled. The lock is a file created by bash itself with
+# noclobber, which is an exclusive create. `mkdir` is not used: on some systems it
+# reports success to both of two racing callers.
+LOCK="$DIR.lock"; GOT=0
+lock() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+    if ( set -o noclobber; : > "$LOCK" ) 2>/dev/null; then GOT=1; return 0; fi
+    sleep 0.05
+  done
+  # Could not get it in two seconds. Clear it if it is stale, and carry on unlocked.
+  find "$LOCK" -maxdepth 0 -type f -mmin +1 -delete 2>/dev/null
+  return 0
+}
+finish() { [ "$GOT" = 1 ] && rm -f "$LOCK" 2>/dev/null; exit 0; }
+
 # A worker finished. Checked before the nested test below, because this event carries
 # the id of the worker that stopped.
 if [ "$EVENT" = "SubagentStop" ]; then
   AID=$(printf '%s' "$IN" | jq -r '.agent_id // ""' 2>/dev/null) || exit 0
-  if safe_id "$AID"; then
-    # If the launch report has not arrived yet, leave a note so that it does not
-    # recreate the marker afterwards. Notes (d-*) are never counted.
-    [ -f "$DIR/a-$AID" ] && rm -f "$DIR/a-$AID" 2>/dev/null || : > "$DIR/d-$AID" 2>/dev/null
-  fi
-  exit 0
+  safe_id "$AID" || exit 0
+  lock
+  # If the launch report has not arrived yet, leave a note so that it does not recreate
+  # the marker afterwards. Notes (d-*) are never counted.
+  if [ -f "$DIR/a-$AID" ]; then rm -f "$DIR/a-$AID" 2>/dev/null; else : > "$DIR/d-$AID" 2>/dev/null; fi
+  finish
 fi
 
 # A nested dispatch from inside a worker carries the parent's session id, so its
@@ -86,6 +113,7 @@ if [ "$EVENT" = "PostToolUse" ]; then
   [ -n "$TUID" ] || exit 0
   STATUS=$(printf '%s' "$IN" | jq -r '.tool_response.status? // ""' 2>/dev/null) || STATUS=""
   AID=$(printf '%s' "$IN" | jq -r '(.tool_response.agentId? // .tool_response.agent_id? // "")' 2>/dev/null) || AID=""
+  lock
   if [ "$STATUS" = "async_launched" ] && safe_id "$AID" && [ -f "$DIR/d-$AID" ]; then
     rm -f "$DIR/$TUID" "$DIR/d-$AID" 2>/dev/null   # it already stopped
   elif [ "$STATUS" = "async_launched" ] && safe_id "$AID" && [ -f "$DIR/$TUID" ]; then
@@ -94,7 +122,7 @@ if [ "$EVENT" = "PostToolUse" ]; then
   else
     rm -f "$DIR/$TUID" 2>/dev/null
   fi
-  exit 0
+  finish
 fi
 
 if [ "$EVENT" != "PreToolUse" ]; then          # PostToolUseFailure and anything else
@@ -102,159 +130,180 @@ if [ "$EVENT" != "PreToolUse" ]; then          # PostToolUseFailure and anything
   exit 0
 fi
 
+# A worker given its own worktree edits its own copy of the files.
+[ "$ISOLATION" = "worktree" ] && exit 0
+
 # ---- PreToolUse: can this agent edit? ------------------------------------------------
-# The rule is strict and leans one way: an agent counts as an EDITOR unless its
-# definition is found and proves otherwise. A definition that cannot be read exactly is
-# an editor. Only two things are let through without a marker: an agent whose tools are
-# listed and include no editing tool, and one that declares `concurrency: parallel`.
-#
 # A plugin agent is dispatched as <plugin>:<name>; a project or personal agent by its
-# bare name. Another plugin's agents cannot be located from here, so they fail open,
-# and so does a bare name with no definition that is not a known built-in.
+# bare name. Another plugin's agents cannot be located from here, so they are let
+# through, and so is a bare name with no definition that is not a known built-in.
+#
+# A definition proves an agent READ-ONLY only in these exact forms. The frontmatter must
+# open and close with ---, and every line outside a list must be `key: value`, a
+# comment or blank. Then either
+#   tools: Read, Grep            one line, comma separated
+#   tools: [Read, Grep]          one line, in brackets
+#   tools:                       or one item per line
+#     - Read
+#   where every item is a tool from the list in the program below (none of which edits
+#   files) or an MCP tool, optionally followed by (a pattern); or
+#   no `tools` key at all, and `disallowedTools` in one of the same forms naming Edit,
+#   Write and NotebookEdit.
+# The keys must be spelled exactly `tools` and `disallowedTools`. A definition is
+# PARALLEL, and also let through, if it says exactly `concurrency: parallel`.
 [ -z "$TYPE" ] && TYPE=general-purpose   # no type given: Claude Code uses the general-purpose agent
 NAME=${TYPE##*:}
-case "$NAME" in ''|*[!A-Za-z0-9_.-]*) exit 0 ;; esac   # not a name an agent file could have
+[ -n "$NAME" ] || exit 0
 
-# A definition is matched by its `name:` line, in any subfolder, then by file name.
-find_def() { # $1 = directory
-  [ -d "$1" ] || return 1
-  local f
-  f=$(grep -rlE --include='*.md' "^name:[[:space:]]*[\"']?$NAME_RE[\"']?[[:space:]]*\$" "$1" 2>/dev/null | head -1)
-  [ -n "$f" ] || f=$(find "$1" -name "$NAME.md" -type f 2>/dev/null | head -1)
-  [ -n "$f" ] && printf '%s' "$f"
-}
-NAME_RE=$(printf '%s' "$NAME" | sed 's/[.]/[.]/g')
-DEF=""
-if [ -n "${COST_ROUTING_AGENT_DIR:-}" ]; then
-  DEF=$(find_def "$COST_ROUTING_AGENT_DIR")
-else
-  case "$TYPE" in
-    "$PLUGIN_NAME":*) DEF=$(find_def "$PLUGIN_ROOT/agents") ;;
-    *:*) exit 0 ;;
-    *) for d in "${CLAUDE_PROJECT_DIR:-$PWD}/.claude/agents" \
-                "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents" \
-                "$PLUGIN_ROOT/agents"; do
-         DEF=$(find_def "$d") && [ -n "$DEF" ] && break
-       done ;;
-  esac
-fi
-
-if [ -n "$DEF" ] && [ -f "$DEF" ]; then
-  KIND=$(awk '
+# Prints "editor", "readonly" or "parallel" for one definition file, or nothing if the
+# file is not a definition of the agent named in -v want (compared without case).
+classify() {
+  awk -v want="$NAME" -v base="$(basename "$1" .md)" '
     function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
-    function unq(x) { x = trim(x); if (x ~ /^".*"$/ || x ~ /^\047.*\047$/) x = substr(x, 2, length(x) - 2); return trim(x) }
     function nocomment(x) { sub(/[ \t]+#.*$/, "", x); return x }
-    # Adds the items of a comma list to the set for key k. Returns 0 if one is unreadable.
-    function items(k, v,   n, i, it, nm, parts) {
-      n = split(v, parts, ",")
-      for (i = 1; i <= n; i++) {
-        it = unq(parts[i]); if (it == "") continue
-        if (it == "*") { star[k] = 1; cnt[k]++; continue }
-        nm = it; sub(/[^A-Za-z0-9_].*$/, "", nm)
-        if (nm == "") { if (it ~ /^[A-Za-z0-9_ *:.\/()=-]+$/) { cnt[k]++; continue }; return 0 }
-        cnt[k]++; has[k, tolower(nm)] = 1
-      }
+    function unq(x) {
+      if (x ~ /^"[^"\\]*"$/ || x ~ /^\047[^\047\\]*\047$/) return substr(x, 2, length(x) - 2)
+      return x
+    }
+    function item(k, x,   nm) {
+      x = unq(trim(x))
+      if (x !~ /^[A-Za-z][A-Za-z0-9_-]*[*]?(\([^()]*\))?$/) return 0
+      nm = x; sub(/\(.*$/, "", nm)
+      cnt[k]++
+      if (k == "tools") { if (!(nm in safe) && nm !~ /^mcp__[A-Za-z0-9_-]+[*]?$/) unsafe = 1 }
+      else dis[nm] = 1
       return 1
     }
+    # A comma list, split outside parentheses. Returns 0 unless every piece is an item.
+    function items(k, v,   i, ch, depth, cur) {
+      depth = 0; cur = ""
+      for (i = 1; i <= length(v); i++) {
+        ch = substr(v, i, 1)
+        if (ch == "(") depth++
+        else if (ch == ")") { depth--; if (depth < 0) return 0 }
+        if (ch == "," && depth == 0) { if (!item(k, cur)) return 0; cur = "" } else cur = cur ch
+      }
+      if (depth != 0) return 0
+      return item(k, cur)
+    }
+    BEGIN {
+      n = split("Read Grep Glob Bash LSP WebFetch WebSearch TodoWrite Task Agent BashOutput KillShell KillBash NotebookRead Skill ToolSearch ListMcpResourcesTool ReadMcpResourceTool SlashCommand ExitPlanMode EnterPlanMode AskUserQuestion TaskOutput TaskStop Monitor", a, " ")
+      for (i = 1; i <= n; i++) safe[a[i]] = 1
+      if (tolower(base) == tolower(want)) match_ = 1
+    }
     { sub(/\r$/, "") }
-    NR == 1 { if ($0 !~ /^---[ \t]*$/) { bad = 1; exit }; next }
-    /^---[ \t]*$/ { closed = 1; exit }
+    # Any line of the file that looks like a name line can make the file a match. Being
+    # generous here only ever adds a definition to the ones that are checked.
+    /^[ \t]*name[ \t]*:/ { v = $0; sub(/^[^:]*:/, "", v); if (tolower(unq(trim(nocomment(v)))) == tolower(want)) match_ = 1 }
+    done { next }
+    NR == 1 { if ($0 !~ /^---[ \t]*$/) { bad = 1; done = 1 }; next }
+    /^---[ \t]*$/ { closed = 1; done = 1; next }
     {
       line = $0
       if (line ~ /^[ \t]*(#.*)?$/) next
-      if (flow != "") {                         # inside a [ .. ] list that spans lines
-        line = nocomment(line)
-        if (index(line, "]")) { sub(/\].*$/, "", line); if (!items(flow, line)) bad = 1; flow = "" }
-        else if (!items(flow, line)) bad = 1
-        next
-      }
-      if (line ~ /^[A-Za-z_][A-Za-z0-9_-]*[ \t]*:/) {
-        key = tolower(line); sub(/[ \t]*:.*$/, "", key)
+      if (line ~ /^[^ \t-]/) {                         # a line that starts a key
+        if (line !~ /^[A-Za-z][A-Za-z0-9_-]*:([ \t]|$)/) { bad = 1; next }
+        key = line; sub(/:.*$/, "", key)
         val = line; sub(/^[^:]*:/, "", val); val = trim(nocomment(val))
-        cur = ""
-        if (key == "tools" || key == "disallowedtools") {
-          seen[key] = 1
-          if (val == "") cur = key
-          else if (val ~ /^\[/) {
-            sub(/^\[/, "", val)
-            if (index(val, "]")) { sub(/\].*$/, "", val); if (!items(key, val)) bad = 1 }
-            else { if (!items(key, val)) bad = 1; flow = key }
-          }
-          else if (!items(key, val)) bad = 1
+        lk = tolower(key); cur = ""; ours = 0
+        if (lk == "tools" || lk == "disallowedtools" || lk == "concurrency") {
+          ours = 1
+          wantkey = (lk == "disallowedtools") ? "disallowedTools" : lk
+          if (key != wantkey || seen[lk]++) { bad = 1; next }      # another spelling, or given twice
         }
-        else if (key == "concurrency") { if (tolower(unq(val)) == "parallel") par = 1 }
+        if (lk == "concurrency") { if (unq(val) == "parallel") par = 1 }
+        else if (lk == "tools" || lk == "disallowedtools") {
+          if (val == "") cur = lk
+          else if (val ~ /^\[.*\]$/) { if (!items(lk, substr(val, 2, length(val) - 2))) bad = 1 }
+          else if (!items(lk, val)) bad = 1
+        }
         next
       }
+      # An indented line, or one that starts with a dash.
       if (cur != "") {
-        if (line ~ /^[ \t]*-[ \t]+/) { sub(/^[ \t]*-[ \t]+/, "", line); if (!items(cur, nocomment(line))) bad = 1 }
-        else if (line ~ /^[ \t]/) bad = 1        # something under the key that is not an item
-        else cur = ""
+        if (line ~ /^[ \t]*-[ \t]+[^ \t]/) { x = line; sub(/^[ \t]*-[ \t]+/, "", x); if (!item(cur, nocomment(x))) bad = 1 }
+        else bad = 1
         next
       }
+      if (ours) bad = 1                                # a continuation of a value we must read
     }
     END {
-      if (bad || !closed || flow != "") { print "editor"; exit }
-      if (par) { print "parallel"; exit }
-      split("edit write multiedit notebookedit", ed, " ")
-      if (seen["tools"] && cnt["tools"] > 0) {
-        if (star["tools"]) { print "editor"; exit }
-        for (i = 1; i <= 4; i++) if ((("tools", ed[i]) in has) && !(("disallowedtools", ed[i]) in has)) { print "editor"; exit }
-        print "readonly"; exit
-      }
-      # No tools listed: every tool is inherited, unless both are given up by name.
-      if ((("disallowedtools", "edit") in has) && (("disallowedtools", "write") in has)) print "readonly"
-      else print "editor"
-    }' "$DEF" 2>/dev/null) || KIND=editor
-  case "$KIND" in readonly|parallel) exit 0 ;; esac
+      if (!match_) exit
+      if (bad || !closed) print "editor"
+      else if (par) print "parallel"
+      else if (seen["tools"]) print ((cnt["tools"] > 0 && !unsafe) ? "readonly" : "editor")
+      else print ((("Edit" in dis) && ("Write" in dis) && ("NotebookEdit" in dis)) ? "readonly" : "editor")
+    }' "$1" 2>/dev/null
+}
+
+# Every definition of this name, in every folder that applies, is checked. If any of
+# them is an editor, the agent is an editor: the guard cannot tell which one Claude
+# Code will load.
+if [ -n "${COST_ROUTING_AGENT_DIR:-}" ]; then
+  set -- "$COST_ROUTING_AGENT_DIR"
 else
-  # No definition. These built-ins can edit; anything else unknown fails open.
   case "$TYPE" in
-    general-purpose|claude|fork) ;;
-    *) exit 0 ;;
+    "$PLUGIN_NAME":*) set -- "$PLUGIN_ROOT/agents" ;;
+    *:*) exit 0 ;;
+    *) set -- "${CLAUDE_PROJECT_DIR:-$PWD}/.claude/agents" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents" "$PLUGIN_ROOT/agents" ;;
   esac
 fi
+KINDS=""
+for d in "$@"; do
+  [ -d "$d" ] || continue
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    k=$(classify "$f") || k=editor
+    [ -n "$k" ] && KINDS="$KINDS $k"
+  done <<EOF
+$(find -L "$d" -type f -name '*.md' 2>/dev/null | head -500)
+EOF
+done
+case "$KINDS" in
+  *editor*) ;;                                         # at least one definition can edit
+  '') # No definition. These built-ins can edit; anything else unknown is let through.
+      case "$(printf '%s' "$TYPE" | tr 'A-Z' 'a-z')" in
+        general-purpose|claude|fork) ;;
+        *) exit 0 ;;
+      esac ;;
+  *) exit 0 ;;                                         # every definition is read-only or parallel
+esac
 
 [ -n "$TUID" ] || exit 0   # nothing to key a marker on
 
-# ---- count and record under a lock --------------------------------------------------
-# Two dispatches sent in one message can reach this point at the same moment. Without
-# the lock both would count zero and both would pass. The lock is a file created by
-# bash itself with noclobber, which is an exclusive create. `mkdir` is not used: on
-# some systems it reports success to both of two racing callers.
-LOCK="$DIR.lock"; GOT=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-  if ( set -o noclobber; : > "$LOCK" ) 2>/dev/null; then GOT=1; break; fi
-  sleep 0.05
-done
-if [ "$GOT" != 1 ]; then
-  # Could not get it in two seconds. Clear it if it is stale, and carry on unlocked.
-  find "$LOCK" -maxdepth 0 -type f -mmin +1 -delete 2>/dev/null
-fi
-finish() { [ "$GOT" = 1 ] && rm -f "$LOCK" 2>/dev/null; exit 0; }
+lock
 
-# The manifest. One line per task: the worker, then the files or folders it owns,
-# separated by spaces, as paths relative to the project. It is read strictly:
-#   absent, or no line that names a file   -> it settles nothing; ignored
-#   a path that is absolute, has "..", or is a pattern -> the manifest is refused
-#   two lines owning the same path, or one owning a folder the other is in -> refused
-# A refused manifest does not unlock the guard.
+# ---- the manifest ----------------------------------------------------------------------
+# One line per task, in exactly this form:
+#   worker  path [path ...]
+# The worker is a name (letters, digits, - _ :). A path is relative to the project and
+# uses only letters, digits and . _ / @ + - ; one comma after it is ignored. Blank lines
+# and lines starting with # are skipped. Any other line, an absolute path, a path with
+# "..", or more than 500 paths makes the manifest REFUSED. It is also refused when two
+# lines own the same path, or one owns a folder that the other's path is inside; paths
+# are compared without regard to case. A refused manifest does not unlock the guard.
 MSTATE=absent; MWHY=""
 if [ -s "$MANIFEST" ]; then
   MOUT=$(awk '
+    function refuse(why) { print "bad " why; err = 1; exit }
     { sub(/\r$/, "") }
     /^[ \t]*(#|$)/ { next }
     {
+      if ($0 !~ /^[\t -~]*$/) refuse("a character that is not plain text on line " NR)
+      if ($1 !~ /^[A-Za-z][A-Za-z0-9_:-]*$/) refuse("line " NR " does not start with a worker name")
+      if (NF < 2) refuse("line " NR " names no file")
       for (i = 2; i <= NF; i++) {
-        f = $i; sub(/,+$/, "", f); if (f == "") continue
-        if (f ~ /^[\/~]/) { print "bad absolute path " f; err = 1; exit }
-        if (f ~ /(^|\/)\.\.(\/|$)/) { print "bad path with .. " f; err = 1; exit }
-        if (f ~ /[*?\[\]{}]/) { print "bad pattern " f; err = 1; exit }
+        f = $i; sub(/,$/, "", f)
+        if (f !~ /^[A-Za-z0-9_.\/@+-]+$/) refuse("a path that is not plain on line " NR)
+        if (f ~ /^\//) refuse("an absolute path: " f)
+        if (f ~ /(^|\/)\.\.(\/|$)/) refuse("a path with ..: " f)
         gsub(/\/+/, "/", f)
         while (f ~ /^\.\//) f = substr(f, 3)
         while (f ~ /\/\.\//) sub(/\/\.\//, "/", f)
         sub(/\/\.$/, "", f); sub(/\/$/, "", f)
-        if (f == "" || f == ".") { print "bad whole-project path"; err = 1; exit }
-        n++; path[n] = f; line[n] = NR
+        if (f == "" || f == ".") refuse("a path that is the whole project")
+        if (++n > 500) refuse("more than 500 paths")
+        path[n] = tolower(f); line[n] = NR
       }
     }
     END {
@@ -266,8 +315,10 @@ if [ -s "$MANIFEST" ]; then
         if (p == q || index(q, p "/") == 1 || index(p, q "/") == 1) { print "dup " (length(p) <= length(q) ? p : q); exit }
       }
       print "ok"
-    }' "$MANIFEST" 2>/dev/null) || MOUT="bad unreadable"
+    }' "$MANIFEST" 2>/dev/null) || MOUT="bad it could not be read"
+  [ -n "$MOUT" ] || MOUT="bad it could not be read"
   MSTATE=${MOUT%% *}; MWHY=${MOUT#* }
+  case "$MSTATE" in ok|dup|bad|absent) ;; *) MSTATE=bad; MWHY="it could not be read" ;; esac
   [ "$MSTATE" = ok ] && { : > "$DIR/$TUID" 2>/dev/null; finish; }
 fi
 
@@ -277,7 +328,7 @@ case "$INFLIGHT" in ''|*[!0-9]*) finish ;; esac
 
 if [ "$INFLIGHT" -ge 1 ] && { [ "$MSTATE" = dup ] || [ "$MSTATE" = bad ]; }; then
   if [ "$MSTATE" = dup ]; then WHY="it gives the same file or folder to more than one worker ($MWHY)"
-  else WHY="it could not be read exactly ($MWHY); list files or folders as paths relative to the project, separated by spaces"; fi
+  else WHY="it is not in the exact form the guard reads ($MWHY). Write one line per worker: the worker name, then files or folders as paths relative to the project, separated by spaces"; fi
   jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg w "$WHY" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
@@ -289,7 +340,7 @@ if [ "$INFLIGHT" -ge 1 ]; then
   jq -cn --arg a "$TYPE" --arg m "$MANIFEST" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
-      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (agent, then the files it owns) to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Read-only workers (scout, architect, oracle) and digest are never blocked, so fan those out freely.")}}'
+      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (worker name, then the files or folders it owns, as paths relative to the project) to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Workers whose listed tools cannot edit (scout, architect, oracle) and digest are never blocked, so fan those out freely.")}}'
   finish
 fi
 
