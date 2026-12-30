@@ -36,11 +36,9 @@ human() { awk '{ if($1>=1e9) printf "%.2fB", $1/1e9;
 if [ "${1:-}" = "--ledger" ]; then
   [ -f "$LEDGER" ] || { echo "no ledger yet: $LEDGER"; exit 0; }
   echo "=== budget ledger (last 25) ==="
-  tail -n 25 "$LEDGER" | jq -r '[.ts, .event, (.final_context//0|tostring),
-     (if .hard_stop_tripped then "HARD-STOP" else "" end), (.cwd//"")] | @tsv' \
-    | column -t -s$'\t'
-  echo
-  echo "compactions logged: $(grep -c '"compaction"' "$LEDGER" 2>/dev/null || echo 0)"
+  tail -n 25 "$LEDGER" | jq -r 'select(.event == "session_end")
+     | [.ts, (.final_context//0|tostring), ((.transcript_bytes//0)/1024|floor|tostring) + "K", (.cwd//"")] | @tsv' \
+    | { printf 'ENDED\tFINAL_CONTEXT\tTRANSCRIPT\tFOLDER\n'; cat; } | column -t -s$'\t'
   exit 0
 fi
 
@@ -60,7 +58,7 @@ if [ "${1:-}" = "--shapes" ]; then
         printf "%7s%s %-6s  %s\n" "$n" "$mark" "$first" "$(printf '%s' "$shape" | cut -c1-92)"
       done
   echo
-  echo "* = past the nudge threshold ($AT). A shape that keeps climbing and is pure plumbing"
+  echo "* = past the note threshold ($AT). A shape that keeps climbing and is pure plumbing"
   echo "belongs in the project's .claude/scripts/ — see the script-first rule. Values, paths and"
   echo "numbers are stripped, so one line here is every run of that command, whatever its args."
   exit 0
