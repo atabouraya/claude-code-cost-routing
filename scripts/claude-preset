@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# claude-preset — start a Claude Code session at the model/effort the task class actually needs.
+#
+# The decision rule (the same one the routing rules state):
+#   1. Is the acceptance criterion machine-checkable (test/compiler/lint/grep count)?
+#   2. Is there one obvious way to do it — no design choice?
+#   3. Is the blast radius local and reversible?
+#   All three yes -> sonnet. All three yes and it is pure retrieval -> haiku.
+#   Any no -> opus.
+#
+# Effort tracks AMBIGUITY, not importance. Low effort on an ambiguous task costs more,
+# not less: the bill is requests x context, and a bad plan buys more tool calls than
+# the thinking would have cost.
+
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+usage: claude-preset <preset> [claude args...]
+
+  find    haiku  / low     locate code, answer a question from the repo, read logs
+  mech    sonnet / low     rename, reformat, bump, apply one decided pattern
+  build   sonnet / high    implement a spec'd piece, make a failing test pass
+  think   opus   / high    design, debug, review, audit, anything ambiguous   [default]
+  gate    opus   / xhigh   release / security gate only — ask before using this
+
+  claude-preset                 print this table
+  claude-preset think --resume    presets pass every extra argument through to claude
+
+Mid-session you are not stuck: /model and /effort both override the preset.
+USAGE
+}
+
+case "${1:-}" in
+  find)  m=haiku;  e=low ;;
+  mech)  m=sonnet; e=low ;;
+  build) m=sonnet; e=high ;;
+  think) m=opus;   e=high ;;
+  gate)  m=opus;   e=xhigh ;;
+  -h|--help|help|"") usage; exit 0 ;;
+  *) echo "claude-preset: unknown preset '${1}'" >&2; echo >&2; usage >&2; exit 2 ;;
+esac
+shift
+
+echo "claude-preset: $m / effort $e" >&2
+exec claude --model "$m" --effort "$e" "$@"
