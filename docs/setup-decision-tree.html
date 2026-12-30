@@ -328,24 +328,24 @@
     var dispatch = C([
       S({ t: "Is this a helper the hook cannot look up, or is it being started by another helper?",
           x: "The hook reads a helper’s definition file to learn what it can do. It can find this plugin’s helpers, and those defined in your project or in your own agents folder.",
-          y: "A built-in general-purpose helper, or a helper from a different plugin.", n: "cost-routing:grunt, or a helper defined in your project’s .claude/agents.",
+          y: "A helper from a different plugin.", n: "cost-routing:grunt, a helper defined in your project’s .claude/agents, or the built-in general-purpose helper.",
           w: "The hook cannot tell whether an unknown helper edits files, so it does not interfere.",
           m: "hooks/dispatch-guard.sh" }, go("It is not tracked, so this check cannot protect against clashes with it.")),
       S({ t: "Is this helper able to edit your files?",
           x: "Some helpers change code. Others only read and report.",
           y: "grunt and builder.", n: "scout, architect and oracle only read; digest writes only its own summary file.",
           w: "Read-only helpers can run side by side freely.",
-          m: "hooks/dispatch-guard.sh", d: "The hook reads the tools line in the helper’s definition. Edit, Write or * means it can edit, unless the definition also says concurrency: parallel, as digest’s does. A definition with no tools line is not counted. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
+          m: "hooks/dispatch-guard.sh", d: "The hook reads the tools entry in the helper’s definition, written on one line or as a list. Edit, Write or * means it can edit, unless the definition also says concurrency: parallel, as digest’s does. A definition with no tools entry can use every tool, so it counts as one that can edit, unless it gives up both Edit and Write under disallowedTools. A dispatch that names no helper runs as the general-purpose helper and is counted too. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
       S({ t: "Has Claude already written down which helper owns which files?",
           x: "That list is called a manifest. The orchestrate skill writes it before starting several helpers.",
           y: "You approved a task table and the list was saved.", n: "Claude is starting a second helper on impulse.",
           w: "Two helpers editing one file can silently lose an edit, and finding and redoing it costs more than the helpers saved.",
-          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook checks that it is not empty and that no file is listed under two helpers. It cannot see which files a helper goes on to edit. Once a valid one is written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
+          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook checks that it names at least one file and that no file is listed under two helpers. It cannot see which files a helper goes on to edit. Once a valid one is written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
       S({ t: "Is another editing helper still running?",
           x: "The hook keeps a marker for each editing helper it let start, and removes the marker when that helper reports back.",
           y: "builder is still working on the login module.", n: "The previous grunt has reported back.",
           w: "Same risk: two editors, one file, and an edit lost without any error.",
-          m: "hooks/dispatch-guard.sh", d: "Markers older than 30 minutes are ignored, so a helper that died cannot block the session for good. COST_ROUTING_DISPATCH_TTL changes that time, in seconds. COST_ROUTING_DISPATCH_OFF turns the hook off." },
+          m: "hooks/dispatch-guard.sh", d: "A dispatch that never reports back is ignored after 30 minutes, and a started helper that never reports stopping after 4 hours, so a helper that died cannot block the session for good. COST_ROUTING_DISPATCH_TTL and COST_ROUTING_WORKER_TTL change those times, in seconds. COST_ROUTING_DISPATCH_OFF turns the hook off." },
         L("block", "The second helper is refused", "It does not start. Claude is told to wait for the first one, or to write down who owns which files and try again."))
     ], go("It is noted as running, so a second editing helper will be held back."));
 
@@ -354,12 +354,12 @@
           x: "Things like moving between folders, listing files or printing the date are ignored.",
           y: "cd, ls, or running a file kept in .claude/scripts.", n: "A long command that searches a log, filters it and counts the results.",
           w: "Only longer, repeated commands are worth scripting.",
-          m: "hooks/script-candidate.sh", d: "Skipped: anything that mentions .claude/scripts/ or ctx-usage; commands that begin with cd, ls, pwd, echo, clear, which, command, true, false, exit, printf, wc, file, date or whoami, even if more follows; and, after simplifying, anything under 12 characters or of a single word." }, L("allow", "Nothing happens", "The command is not counted.")),
+          m: "hooks/script-candidate.sh", d: "Skipped: anything that mentions .claude/scripts/ or ctx-usage; commands that begin with cd, ls, pwd, echo, clear, which, command, true, false, exit, printf, wc, file, date or whoami, even if more follows; and, after simplifying, anything under 8 characters or of a single word." }, L("allow", "Nothing happens", "The command is not counted.")),
       S({ t: "Is this the 3rd or 10th time this kind of command has run on this machine?",
           x: "Commands that differ only in quoted text, paths or numbers count as the same kind, across all sessions.",
           y: "The last 20 commits this morning, the last 5 an hour later, the last 50 now.", n: "The first or second time.",
           w: "A script would do it in one step and print only a summary.",
-          m: "hooks/script-candidate.sh", d: "The command as typed is not stored. Quoted text, variables, assigned values, paths and numbers are replaced first, and the simplified form is logged under ~/.claude/cost-routing/telemetry. Other unquoted words are kept. COST_ROUTING_SHAPE_AT and COST_ROUTING_SHAPE_AGAIN change the two counts, and COST_ROUTING_SHAPE_OFF turns the hook off." },
+          m: "hooks/script-candidate.sh", d: "The command as typed is not stored. Only the command word, the names of flags, and one subcommand from a fixed list for well-known tools are logged, under ~/.claude/cost-routing/telemetry. Every other word is replaced by a placeholder. COST_ROUTING_SHAPE_AT and COST_ROUTING_SHAPE_AGAIN change the two counts, and COST_ROUTING_SHAPE_OFF turns the hook off." },
         L("advise", "Claude gets a note: this could be a script", "It suggests moving the command into the project’s .claude/scripts folder, and ignoring the note if the judgment differs each time. Nothing is refused."))
     ], L("allow", "Nothing happens", "The simplified form of the command is counted, and you notice nothing."));
 
@@ -384,7 +384,7 @@
           G("Two helpers editing at once", "a second file-editing helper starting while another is still running.", "the second helper does not start, and Claude is told why. Otherwise nothing.", "dispatch-guard · before a helper starts", dispatch),
           G("An editing helper reports back", "the end of a helper started earlier.", "nothing.", "dispatch-guard · after a helper returns", L("record", "The helper is marked as no longer running", "The next editing helper is then free to start.")),
           G("Commands typed again and again", "the same kind of shell command being repeated by hand.", "a note for Claude suggesting a script. Nothing is refused.", "script-candidate · after each shell command", script),
-          G("The session ends", "the session closing.", "nothing.", "session-ledger · when the session ends", L("record", "One line is added to a usage log", "It records the time, the session, its folder, the final context size and the size of the session’s log file. It also clears the helper markers and manifest of that session.", { d: "Written to ~/.claude/cost-routing/telemetry/budget.jsonl, on your computer. COST_ROUTING_DATA moves the data folder, and COST_ROUTING_LEDGER_OFF turns this hook off." }))
+          G("The session ends", "the session closing.", "nothing.", "session-ledger · when the session ends", L("record", "One line is added to a usage log", "It records the time, the session, its folder, the final context size and the size of the session’s log file. It also clears the helper markers and manifest of that session.", { d: "Written to ~/.claude/cost-routing/telemetry/budget.jsonl, on your computer. COST_ROUTING_DATA moves the data folder, and COST_ROUTING_LEDGER_OFF stops the log line; the markers and manifest are still cleared." }))
         ]]
     ];
   }

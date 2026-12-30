@@ -30,10 +30,15 @@ umask 077
 
 [ -n "${COST_ROUTING_DISPATCH_OFF:-}" ] && exit 0
 
-# Markers older than this are assumed to belong to a dispatch that died without
-# reporting back (a stopped turn, a crash, a declined permission prompt). Without a TTL
-# the guard would wedge a session permanently on one lost event.
+# A marker for a dispatch that has not reported back is dropped after TTL seconds (a
+# stopped turn, a crash, a declined permission prompt). A marker for a worker that is
+# known to have started is kept for WORKER_TTL, since long work is normal and a marker
+# dropped early would let a second editor in beside a live one. Without any limit the
+# guard would wedge a session permanently on one lost event. 0 turns a limit off.
 TTL=${COST_ROUTING_DISPATCH_TTL:-1800}
+WORKER_TTL=${COST_ROUTING_WORKER_TTL:-14400}
+case "$TTL" in ''|*[!0-9]*) TTL=1800 ;; esac
+case "$WORKER_TTL" in ''|*[!0-9]*) WORKER_TTL=14400 ;; esac
 DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
 PLUGIN_NAME=${COST_ROUTING_PLUGIN_NAME:-cost-routing}
 PLUGIN_ROOT=${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
@@ -67,17 +72,19 @@ fi
 NESTED=$(printf '%s' "$IN" | jq -r '.agent_id // empty' 2>/dev/null) || exit 0
 [ -n "$NESTED" ] && exit 0
 
-# Drop markers left behind by dispatches that never reported back.
-if [ "$TTL" -gt 0 ] 2>/dev/null; then
-  find "$DIR" -type f -mmin +$(( TTL / 60 )) -delete 2>/dev/null
-fi
+# Drop markers left behind by dispatches that never reported back. A limit under one
+# minute is rounded up, because that is the smallest age `find` can test.
+mins() { [ "$1" -lt 60 ] && echo 1 || echo $(( $1 / 60 )); }
+[ "$TTL" -gt 0 ] && find "$DIR" -type f ! -name 'a-*' -mmin +"$(mins "$TTL")" -delete 2>/dev/null
+[ "$WORKER_TTL" -gt 0 ] && find "$DIR" -type f -name 'a-*' -mmin +"$(mins "$WORKER_TTL")" -delete 2>/dev/null
 
 if [ "$EVENT" = "PostToolUse" ]; then
   [ -n "$TUID" ] || exit 0
   STATUS=$(printf '%s' "$IN" | jq -r '.tool_response.status? // ""' 2>/dev/null) || STATUS=""
   AID=$(printf '%s' "$IN" | jq -r '(.tool_response.agentId? // .tool_response.agent_id? // "")' 2>/dev/null) || AID=""
   if [ "$STATUS" = "async_launched" ] && safe_id "$AID" && [ -f "$DIR/$TUID" ]; then
-    mv -f "$DIR/$TUID" "$DIR/a-$AID" 2>/dev/null   # still running: hold it until SubagentStop
+    # Still running: hold it until SubagentStop. Its age counts from now.
+    mv -f "$DIR/$TUID" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null
   else
     rm -f "$DIR/$TUID" 2>/dev/null
   fi
@@ -93,8 +100,9 @@ fi
 # Decided by the agent's own `tools:` frontmatter, not by a list here. A plugin agent
 # is dispatched as <plugin>:<name>; a project or personal agent by its bare name.
 # Another plugin's agents cannot be located from here, so they fail open.
+[ -z "$TYPE" ] && TYPE=general-purpose   # no type given: Claude Code uses the general-purpose agent
 case "$TYPE" in
-  ''|*/*|*..*) exit 0 ;;   # unknown or unsafe name — fail open
+  */*|*..*) exit 0 ;;   # unsafe name — fail open
 esac
 NAME=${TYPE##*:}
 DEF=""
@@ -116,9 +124,27 @@ if [ -n "$DEF" ] && [ -f "$DEF" ]; then
   # Frontmatter only: stop at the closing delimiter so prose in the body cannot make a
   # read-only agent look like a writer.
   FM=$(awk 'NR==1 && $0!="---"{exit 1} NR>1 && $0=="---"{exit 0} {print}' "$DEF" 2>/dev/null) || exit 0
-  # No `tools:` line means the agent inherits every tool, editing included.
+  # `tools:` may be written on one line or as a list of `- item` lines.
+  fm_list() { printf '%s\n' "$FM" | awk -v k="$1" '
+      { l = tolower($0) }
+      index(l, k ":") == 1 { on = 1; print substr($0, length(k) + 2); next }
+      on && /^[[:space:]]+-/ { print; next }
+      { on = 0 }'; }
+  EDITS='(^|[^A-Za-z])(Edit|Write|MultiEdit|NotebookEdit)([^A-Za-z]|$)|\*'
   if printf '%s\n' "$FM" | grep -qiE '^tools:'; then
-    printf '%s\n' "$FM" | grep -iE '^tools:' | grep -qE 'Edit|Write|\*' || exit 0
+    TOOLS=$(fm_list tools)
+    # An empty value inherits every tool, editing included.
+    if printf '%s' "$TOOLS" | grep -q '[A-Za-z*]'; then
+      printf '%s\n' "$TOOLS" | grep -qE "$EDITS" || exit 0
+    fi
+  else
+    # No `tools:` line means the agent inherits every tool, unless it gives up both
+    # editing tools by name.
+    DENIED=$(fm_list disallowedtools)
+    if printf '%s\n' "$DENIED" | grep -qE '(^|[^A-Za-z])Edit([^A-Za-z]|$)' \
+       && printf '%s\n' "$DENIED" | grep -qE '(^|[^A-Za-z])Write([^A-Za-z]|$)'; then
+      exit 0
+    fi
   fi
   # An agent whose Write is its OUTPUT rather than a change to someone else's files
   # says so itself: `concurrency: parallel`. `digest` is the case that matters.
@@ -127,7 +153,7 @@ else
   # No definition file. The built-in general-purpose agents can edit; anything else
   # unknown fails open.
   case "$TYPE" in
-    general-purpose|claude) ;;
+    general-purpose|claude|fork) ;;
     *) exit 0 ;;
   esac
 fi
@@ -154,10 +180,12 @@ finish() { [ "$GOT" = 1 ] && rm -f "$LOCK" 2>/dev/null; exit 0; }
 # different lines is the very collision the manifest is meant to rule out, so such a
 # manifest does not count. The guard cannot see which files a worker goes on to edit;
 # it can only check that the declared ownership does not overlap.
+# A manifest with no line that names a file settles nothing and is ignored.
 OVERLAP=""
-if [ -s "$MANIFEST" ]; then
+if [ -s "$MANIFEST" ] && awk '!/^[[:space:]]*(#|$)/ && NF >= 2 { ok = 1 } END { exit !ok }' "$MANIFEST" 2>/dev/null; then
   OVERLAP=$(awk '!/^[[:space:]]*(#|$)/ { for (i = 2; i <= NF; i++) {
-                   if (($i in owner) && owner[$i] != NR) dup[$i] = 1; else owner[$i] = NR } }
+                   f = $i; while (substr(f, 1, 2) == "./") f = substr(f, 3)
+                   if ((f in owner) && owner[f] != NR) dup[f] = 1; else owner[f] = NR } }
                  END { for (f in dup) print f }' "$MANIFEST" 2>/dev/null \
             | sort | head -5 | tr '\n' ' ')
   OVERLAP=${OVERLAP% }

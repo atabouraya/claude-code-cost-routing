@@ -145,6 +145,92 @@ printf '{"session_id":"../keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
 printf '{"session_id":"keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
 [ ! -e "$COST_ROUTING_DATA/state/dispatch/keep" ] && [ ! -e "$COST_ROUTING_DATA/state/dispatch/keep.manifest" ] && { echo "  ok   session end clears its own guard state"; pass=$((pass+1)); } || { echo "  FAIL own guard state left behind"; fail=$((fail+1)); }
 
+# --- second review round ---------------------------------------------------------------
+gok() { echo "  ok   $1"; pass=$((pass+1)); }
+gbad() { echo "  FAIL $1"; fail=$((fail+1)); }
+notype() { printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"%s","tool_input":{}}' "$1" "$2" | "$H/dispatch-guard.sh"; }
+
+# A dispatch that names no agent runs as the general-purpose agent, which can edit.
+o=$(notype y1 n1); o=$(notype y1 n2)
+echo "$o" | grep -q '"deny"' && gok "a dispatch with no agent type is guarded" || gbad "no agent type skipped the guard: $o"
+o=$(dg PreToolUse y2 fork k1); o=$(dg PreToolUse y2 fork k2)
+echo "$o" | grep -q '"deny"' && gok "two forks are guarded" || gbad "forks not guarded: $o"
+
+# The tools line may be a list, and an agent may give up the editing tools by name.
+AD=$(mktemp -d)
+printf -- '---\nname: lister\ntools:\n  - Read\n  - Edit\n---\nbody\n' > "$AD/lister.md"
+printf -- '---\nname: reader\ntools:\n  - Read\n  - Grep\n---\nbody\n' > "$AD/reader.md"
+printf -- '---\nname: denied\ndisallowedTools: Edit, Write\n---\nbody\n' > "$AD/denied.md"
+printf -- '---\nname: half\ndisallowedTools: Write\n---\nbody\n' > "$AD/half.md"
+printf -- '---\nname: half2\ndisallowedTools: Edit\n---\nbody\n' > "$AD/half2.md"
+printf -- '---\nname: blank\ntools:\ndescription: x\n---\nbody\n' > "$AD/blank.md"
+printf -- '---\nname: todo\ntools: Read, TodoWrite\n---\nEdit Write in the body\n' > "$AD/todo.md"
+two() { o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t1); COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t2; }
+two y3 lister | grep -q '"deny"' && gok "a tools list that includes Edit is a writer" || gbad "list-form tools read as read-only"
+[ -z "$(two y4 reader)" ] && gok "a tools list without editing tools is read-only" || gbad "read-only list blocked"
+[ -z "$(two y5 denied)" ] && gok "an agent that gives up Edit and Write is read-only" || gbad "disallowedTools ignored"
+two y6 half | grep -q '"deny"' && gok "giving up only Write still leaves a writer" || gbad "half-denied agent read as read-only"
+two y6b half2 | grep -q '"deny"' && gok "giving up only Edit still leaves a writer" || gbad "Edit-only denial read as read-only"
+two y6c blank | grep -q '"deny"' && gok "an empty tools entry inherits every tool" || gbad "empty tools read as read-only"
+[ -z "$(two y7 todo)" ] && gok "TodoWrite is not an editing tool" || gbad "TodoWrite counted as Write"
+rm -rf "$AD"
+
+# Age limits. A started worker outlives the short limit; a small limit keeps fresh markers.
+o=$(dg PreToolUse y8 builder w1)
+o=$(dg PostToolUse y8 builder w1 ',"tool_response":{"status":"async_launched","agentId":"wk1"}')
+touch -t "$(date -v-45M +%Y%m%d%H%M 2>/dev/null || date -d '45 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y8/a-wk1"
+o=$(dg PreToolUse y8 grunt w2)
+echo "$o" | grep -q '"deny"' && gok "a worker running for 45 minutes still holds its slot" || gbad "long-running worker forgotten: $o"
+touch -t "$(date -v-5H +%Y%m%d%H%M 2>/dev/null || date -d '5 hours ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y8/a-wk1"
+o=$(dg PreToolUse y8 grunt w3)
+[ -z "$o" ] && gok "a worker marker older than the worker limit is dropped" || gbad "ancient worker marker kept: $o"
+o=$(dg PreToolUse y9 builder q1)
+touch -t "$(date -v-45M +%Y%m%d%H%M 2>/dev/null || date -d '45 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y9/q1"
+o=$(dg PreToolUse y9 grunt q2)
+[ -z "$o" ] && gok "a dispatch that never reported back frees its slot after 30 minutes" || gbad "dead dispatch kept: $o"
+o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10 builder q1); o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10 grunt q2)
+echo "$o" | grep -q '"deny"' && gok "a limit under a minute keeps a fresh marker" || gbad "small limit dropped a fresh marker"
+# A started worker's age counts from its launch, not from the dispatch.
+o=$(dg PreToolUse y10b builder v1)
+touch -t "$(date -v-20M +%Y%m%d%H%M 2>/dev/null || date -d '20 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y10b/v1"
+o=$(COST_ROUTING_WORKER_TTL=600 dg PostToolUse y10b builder v1 ',"tool_response":{"status":"async_launched","agentId":"wk2"}')
+o=$(COST_ROUTING_WORKER_TTL=600 dg PreToolUse y10b grunt v2)
+echo "$o" | grep -q '"deny"' && gok "a worker's age counts from its launch" || gbad "worker marker kept the dispatch's age: $o"
+o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10c builder u1)
+touch -t "$(date -v-20S +%Y%m%d%H%M.%S 2>/dev/null || date -d '20 seconds ago' +%Y%m%d%H%M.%S)" "$COST_ROUTING_DATA/state/dispatch/y10c/u1"
+o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10c grunt u2)
+echo "$o" | grep -q '"deny"' && gok "a limit under a minute keeps a 20-second-old marker" || gbad "small limit dropped a 20-second-old marker"
+o=$(dg PreToolUse y11 builder z1)
+o=$(dg PostToolUse y11 builder z1 ',"tool_response":{"status":"completed"}'); o=$(dg PreToolUse y11 grunt z2)
+[ -z "$o" ] && gok "a foreground worker frees its slot when it returns" || gbad "foreground worker kept its slot: $o"
+
+# Manifests that settle nothing.
+mf() { printf "$2" > "$COST_ROUTING_DATA/state/dispatch/$1.manifest"; o=$(dg PreToolUse "$1" builder m1); dg PreToolUse "$1" grunt m2; }
+mkdir -p "$COST_ROUTING_DATA/state/dispatch"
+mf y12 '# plan to follow\n\n' | grep -q '"deny"' && gok "a manifest with only comments does not unlock" || gbad "comment-only manifest unlocked"
+mf y13 'builder\ngrunt\n' | grep -q '"deny"' && gok "a manifest that names no file does not unlock" || gbad "file-less manifest unlocked"
+mf y14 'builder ./src/a.ts\ngrunt src/a.ts\n' | grep -q 'src/a.ts' && gok "./file and file are the same file" || gbad "./ prefix hid an overlap"
+[ -z "$(mf y15 'builder src/a.ts\ngrunt src/b.ts\n')" ] && gok "a disjoint manifest still unlocks" || gbad "disjoint manifest blocked"
+
+# Turning the ledger off must not skip the clean-up.
+LD=$(mktemp -d); mkdir -p "$LD/state/dispatch/zz"; : > "$LD/state/dispatch/zz/m"; : > "$LD/state/dispatch/zz.manifest"
+printf '{"session_id":"zz","cwd":"/tmp"}' | COST_ROUTING_DATA="$LD" COST_ROUTING_LEDGER_OFF=1 "$H/session-ledger.sh"
+[ ! -e "$LD/state/dispatch/zz" ] && [ ! -e "$LD/state/dispatch/zz.manifest" ] && gok "ledger off still clears guard state" || gbad "ledger off skipped the clean-up"
+[ ! -e "$LD/telemetry/budget.jsonl" ] && gok "ledger off writes no ledger line" || gbad "ledger off still wrote"
+printf '{"session_id":"zy","cwd":"/tmp"}' | COST_ROUTING_DATA="$LD" "$H/session-ledger.sh"
+[ "$(ls -l "$LD/telemetry/budget.jsonl" 2>/dev/null | cut -c1-10)" = "-rw-------" ] && gok "the session ledger is owner-only" || gbad "session ledger permissions"
+rm -rf "$LD"
+
+# Every hook stays quiet and exits 0 on input it cannot use.
+quiet=1
+for hk in dispatch-guard.sh script-candidate.sh session-ledger.sh; do
+  for payload in '' '[]' 'not json' '{"session_id":5,"tool_input":"x"}' '{"tool_name":"Bash","tool_input":{"command":["a"]}}'; do
+    o=$(printf '%s' "$payload" | COST_ROUTING_DATA="$COST_ROUTING_DATA/junk" COST_ROUTING_SHAPE_LOG="$COST_ROUTING_DATA/junk.tsv" "$H/$hk" 2>&1); rc=$?
+    [ -z "$o" ] && [ "$rc" -eq 0 ] || { quiet=0; echo "       $hk on [$payload]: rc=$rc out=$o"; }
+  done
+done
+[ "$quiet" = 1 ] && gok "all hooks are silent and exit 0 on unusable input" || gbad "a hook complained about unusable input"
+
 echo
 echo "=== script-candidate ==="
 # Builds hook JSON the same way t() does. $2 overrides the tool name.
@@ -172,25 +258,25 @@ sc "./gradlew :android:app:testDebugUnitTest --console=plain"  FIRE
 sc "./gradlew :android:app:testDebugUnitTest --console=plain"  QUIET
 
 # navigation and printing are never script candidates
-sc "ls -la /home/x/code/app/src"   QUIET
-sc "ls -la /home/x/code/app/lib"   QUIET
-sc "ls -la /home/x/code/app/test"  QUIET
+sc "ls -la --color=never /home/x/code/app/src"   QUIET
+sc "ls -la --color=never /home/x/code/app/lib"   QUIET
+sc "ls -la --color=never /home/x/code/app/test"  QUIET
 sc "cd /home/x/code/app && pwd"    QUIET
 sc "cd /home/x/code/lib && pwd"    QUIET
 sc "cd /home/x/code/web && pwd"    QUIET
 
 # already scripted, or one of ours: nothing left to suggest
-sc "bash .claude/scripts/audit.sh ABC-1"  QUIET
-sc "bash .claude/scripts/audit.sh ABC-2"  QUIET
-sc "bash .claude/scripts/audit.sh ABC-3"  QUIET
+sc "bash .claude/scripts/audit.sh --mode full --out report ABC-1"  QUIET
+sc "bash .claude/scripts/audit.sh --mode full --out report ABC-2"  QUIET
+sc "bash .claude/scripts/audit.sh --mode full --out report ABC-3"  QUIET
 sc "ctx-usage --file /tmp/t101.jsonl"  QUIET
 sc "ctx-usage --file /tmp/t102.jsonl"  QUIET
 sc "ctx-usage --file /tmp/t103.jsonl"  QUIET
 
 # a non-Bash tool is ignored outright
-sc "grep -rn pattern src" QUIET Read
-sc "grep -rn pattern src" QUIET Read
-sc "grep -rn pattern src" QUIET Read
+sc "grep -rn --include=x pattern src" QUIET Read
+sc "grep -rn --include=x pattern src" QUIET Read
+sc "grep -rn --include=x pattern src" QUIET Read
 
 # differing literals, paths and numbers must collapse to ONE shape
 LG=$(newlog)
@@ -276,10 +362,63 @@ scv 'TOKEN=FakeEnv1 npm run build -- --prod'
 if [ ! -s "$LV" ]; then bad "value tests logged nothing, so they prove nothing"
 elif grep -qiE 'fake|ghp_|bob' "$LV"; then bad "an argument value reached the shape ledger: $(grep -iE 'fake|ghp_|bob' "$LV" | head -1 | cut -f3)"
 else ok "no argument value reaches the ledger ($(wc -l < "$LV" | tr -d ' ') shapes checked)"; fi
-if grep -q 'curl -H A --token A' "$LV" && grep -q 'npm run A --prod' "$LV"; then ok "program, subcommand and flag names are kept"
+if grep -q 'curl -H A --token A' "$LV" && grep -q 'npm run A -- --prod' "$LV"; then ok "program, subcommand and flag names are kept"
 else bad "shape lost its structure: $(cut -f3 "$LV" | head -3 | tr '\n' '|')"; fi
-perm=$(ls -l "$LV" | cut -c1-10)
-[ "$perm" = "-rw-------" ] && ok "the ledger is readable by its owner only" || bad "ledger permissions are $perm"
+# The log must be owner-only even when the hook is the one that creates it.
+PD=$(mktemp -d); chmod 755 "$PD"
+mkjson 'gradle build --console=plain --offline' | ( umask 022; COST_ROUTING_SHAPE_LOG="$PD/new/shapes.tsv" "$H/script-candidate.sh" >/dev/null )
+perm=$(ls -l "$PD/new/shapes.tsv" 2>/dev/null | cut -c1-10)
+[ "$perm" = "-rw-------" ] && ok "a newly created ledger is readable by its owner only" || bad "new ledger permissions are [$perm]"
+rm -rf "$PD"
+
+# Exact shapes: what is skipped as a unit, and where scanning stops.
+shape() { LX=$(newlog); mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" >/dev/null; cut -f3 "$LX"; }
+eqs() { got=$(shape "$1"); [ "$got" = "$2" ] && ok "shape: $3" || bad "shape: $3: got [$got], want [$2]"; }
+eqs "$(printf 'gradle build --offline\ngit status --short')" 'gradle build --offline' "only the first line is read"
+eqs 'mytool --in x <<EOT --trailing' 'mytool --in A' "a here-document marker ends the scan"
+eqs 'mytool --x $(git log --oneline) --y' 'mytool --x A --y' "a command substitution is one value"
+eqs 'mytool --x `git log --oneline` --y' 'mytool --x A --y' "a backtick substitution is one value"
+eqs 'mytool --aa > out.txt --bb 2>&1' 'mytool --aa --bb' "a redirection and its target are dropped"
+eqs 'git commit -m "a b" --amend' 'git commit -m A --amend' "a listed subcommand is kept"
+eqs 'git frobnicate-secret --amend' 'git A --amend' "an unlisted subcommand is not kept"
+eqs 'A_B=1 ./bin/tool -v -xyz --name=val --flag' 'A_B=A tool -v -xA --name=A --flag' "names kept, values replaced"
+
+# Generated attack: a marked value is planted in every argument position and quoting
+# style this list can combine, and must never reach the ledger. Three things are kept
+# by design and so are never the marker: the command word, the name in NAME=value, and
+# the name of a --flag.
+LF=$(newlog); S='Zq9MARKzq9=='; cases=0
+fz() { cases=$((cases+1)); mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LF" "$H/script-candidate.sh" >/dev/null 2>&1; }
+NL='
+'
+SQ="'"
+for v in "$S" "$S\"x\"" "${S}${SQ}x${SQ}" "$S\\ x" "$S\$(x)" "-p$S" "--token=$S" "--token $S" "x=$S" "$SQ$S$SQ" "\"$S\"" "\"a $S b\"" "${SQ}a; $S b$SQ" "\"a; $S b\"" \
+         "\"a \\\"; $S b\\\" c\"" "\"don${SQ}t\" --pw ${SQ}x; $S y$SQ" "abc\\;$S" "abc\\ $S" "\$(echo $S)" "\"\$(curl \"a b\" $S \"c\")\"" \
+         "\`echo $S\`" "<(echo $S)" "\"first line; $S${NL}second $S line\"" "${SQ}first; $S${NL}second $S$SQ" \
+         "\${VAR:-$S}" "\$'a\\'; $S b'" "https://u:$S@h.test/p?k=$S" "a|x $S" "a;x $S;b" "a&&x $S" \
+         "<<<$S" "<<< \"$S\"" "> $S" "2>$S" "&> $S" "-$S" "--=$S" "--a=b=$S" "{$S,x}" "~/$S" "*$S*" "!$S" "#$S" "x #$S"; do
+  for t in "curl -H x %s https://h.test" "git %s" "git commit -m %s --amend" "docker run --rm -e K=%s img sh -c %s" "mytool sub %s --verbose" \
+           "TOKEN=x npm run build -- %s" "cat f | xargs -I{} tool %s | tee out" "sudo -u root tool %s && other %s" "if tool %s; then tool2 %s; fi" \
+           "(cd d && make %s)" "kubectl %s apply -f -" "env A=1 prog %s"; do
+    fz "${t//%s/$v}"
+  done
+done
+# Unclosed quotes, once per command: two of them in one command would close each other
+# and leave the text between them genuinely unquoted.
+for v in "\"unclosed; $S and more" "${SQ}unclosed; $S and more" "\$(unclosed $S" "\`unclosed $S" "\$'unclosed\\'; $S"; do
+  for t in "curl -H x %s" "git commit -m %s" "mytool sub --flag %s" "a | b %s"; do fz "${t//%s/$v}"; done
+done
+fz "TOKEN=$S npm run build --prod"
+fz "A=1 TOKEN=\"$S\" B='$S' npm run build --prod"
+fz "export TOKEN=$S OTHER=\"$S\" && npm run build"
+fz "$(printf 'kubectl apply -f - <<EOF\ntoken: %s\nEOF' "$S")"
+fz "$(printf 'python3 tool.py --a 1\n%s --b' "$S")"
+fz "$(printf 'docker run \\\n  -e K=%s \\\n  %s img' "$S" "$S")"
+if [ ! -s "$LF" ]; then bad "generated attack logged nothing, so it proves nothing"
+elif grep -q 'Zq9' "$LF"; then bad "generated attack: a value reached the ledger in $(grep -c 'Zq9' "$LF") of $cases cases, first: $(grep 'Zq9' "$LF" | head -1 | cut -f3)"
+else ok "generated attack: no value reaches the ledger ($cases commands, $(wc -l < "$LF" | tr -d ' ') logged)"; fi
+if cut -f3 "$LF" | grep -qE '[^A-Za-z0-9_ .+=|;&-]'; then bad "ledger holds a character outside the allowed set: $(cut -f3 "$LF" | grep -E '[^A-Za-z0-9_ .+=|;&-]' | head -1)"
+else ok "ledger lines use only the allowed characters"; fi
 
 rm -f $SC_LOGS 2>/dev/null
 
@@ -298,6 +437,25 @@ echo "$out" | grep -qE '^TOTAL +: 1K$' && ok "the total includes workers" || bad
 echo '{"type":"summary"}' > "$TD/empty.jsonl"
 out=$("$U" --file "$TD/empty.jsonl" 2>&1)
 echo "$out" | grep -q 'no usage recorded' && ! echo "$out" | grep -qiE 'unbound|division' && ok "a transcript with no usage is reported cleanly" || bad "empty transcript: $out"
+# A transcript cut off mid-line must not hide the lines around it.
+{ row b1 0 100 0; printf '{"message":{"id":"b2","usa'; echo; row b3 0 300 0; } > "$TD/broken.jsonl"
+out=$("$U" --file "$TD/broken.jsonl" 2>&1)
+echo "$out" | grep -qE '^requests +: 2$' && ok "a broken line does not hide later lines" || bad "broken line: $(echo "$out" | grep requests)"
+mkdir -p "$TD/broken/subagents"
+for k in 1 2 3; do { row "c$k" 0 100000 0; printf '{"message":{"id":"cut'; } > "$TD/broken/subagents/agent-$k.jsonl"; done
+out=$("$U" --file "$TD/broken.jsonl" 2>&1)
+echo "$out" | grep -qE '^workers +: 300K ' && ok "worker transcripts ending mid-line are all counted" || bad "worker undercount: $(echo "$out" | grep workers)"
+row z1 0 0 0 > "$TD/zero.jsonl"
+out=$("$U" --file "$TD/zero.jsonl" 2>&1)
+echo "$out" | grep -qiE 'division|unbound|error' && bad "all-zero usage: $out" || ok "all-zero usage prints no error"
+# The listing: OUT% is the main session's output over the main session's tokens.
+mkdir -p "$TD/cfg/projects/-Users-someone-proj/aaaa/subagents"
+row p1 0 900 100 > "$TD/cfg/projects/-Users-someone-proj/aaaa.jsonl"
+row p2 0 9000 0 > "$TD/cfg/projects/-Users-someone-proj/aaaa/subagents/agent-x.jsonl"
+out=$(CLAUDE_CONFIG_DIR="$TD/cfg" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
+echo "$out" | grep -E '^10K ' | grep -q ' 10\.00%' && ok "the listing totals workers and keeps OUT% to the main session" || bad "listing: $(echo "$out" | sed -n '3p')"
+out=$(CLAUDE_CONFIG_DIR="$TD/none" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
+echo "$out" | grep -qiE 'no such|division|unbound' && bad "no transcripts: $out" || ok "no transcripts at all prints no error"
 rm -rf "$TD"
 
 echo "================================"

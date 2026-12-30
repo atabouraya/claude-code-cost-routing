@@ -182,7 +182,7 @@ Everything the plugin writes lives under one directory:
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes.tsv` | One line per shell command Claude runs: the program, a subcommand for well-known tools, and flag names. Arguments are never stored. Trimmed at 20,000 lines |
+| `telemetry/shapes.tsv` | One line per shell command Claude runs, except navigation and very short ones: the command word, flag names, and one subcommand from a fixed list for well-known tools. Every other word is replaced by a placeholder, so argument values are not stored. Trimmed at 20,000 lines |
 | `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
@@ -192,30 +192,39 @@ Everything the plugin writes lives under one directory:
 |---|---|
 | `COST_ROUTING_DATA` | Data directory |
 | `COST_ROUTING_DISPATCH_OFF` | Set to turn the one-writer guard off |
-| `COST_ROUTING_DISPATCH_TTL` | Seconds before a stale worker marker is dropped (default 1800) |
+| `COST_ROUTING_DISPATCH_TTL` | Seconds before the slot of a dispatch that never reported back is freed (default 1800) |
+| `COST_ROUTING_WORKER_TTL` | Seconds before the slot of a started worker that never reported stopping is freed (default 14400) |
 | `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
 | `COST_ROUTING_SHAPE_AT` | Repeats before the nudge (default 3) |
-| `COST_ROUTING_LEDGER_OFF` | Set to turn the session ledger off |
+| `COST_ROUTING_LEDGER_OFF` | Set to stop writing the session ledger |
 
 ## Limits
 
 - `oracle` is pinned to Fable. If your plan has no Fable access, change `model:` in
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
-- The one-writer guard knows this plugin's workers and your project and personal agents.
-  It cannot see another plugin's agents, so it lets those through.
+- The one-writer guard knows this plugin's workers, your project and personal agents,
+  and the built-in general-purpose agent. It cannot see another plugin's agents, so it
+  lets those through.
 - The one-writer guard checks the ownership you declare, not what workers do. It refuses
   a manifest that lists one file under two workers, but it cannot see which files a
-  worker goes on to edit. Once a valid manifest exists, the guard stays open for the rest
-  of that session.
+  worker goes on to edit, and it does not check that the worker being dispatched is one
+  the manifest names. Once a valid manifest exists, the guard stays open for the rest of
+  that session.
 - The guard forgets a worker when it stops. A worker you later continue with a follow-up
   message is not counted again. A dispatch whose permission prompt you decline keeps its
-  slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`).
+  slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`). A background worker that is
+  killed without reporting that it stopped keeps its slot for up to 4 hours
+  (`COST_ROUTING_WORKER_TTL`), and a worker that really runs longer than that stops
+  being counted. To clear a slot by hand, delete the session's folder under
+  `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
-- The script note works on coarse shapes. Because arguments are never stored, two runs
-  of a program with the same flags and different arguments count as the same shape. It
-  looks at the first line of a command only, and ignores very short commands such as
+- The script note works on coarse shapes. Because argument values are not stored, two
+  runs of a program with the same flags and different arguments count as the same shape.
+  It looks at the first line of a command only, and ignores very short commands such as
   `jq -c '.' file`.
+- The command log keeps the command word of each command and the name in `NAME=value`
+  as typed. A secret used as a command name or as a variable name would be stored.
 - The hooks are written for macOS and Linux shells.
 - The size of the saving has not been measured. The table above says what changes, not
   how much you will save. Use `ctx-usage` before and after to see for yourself.
