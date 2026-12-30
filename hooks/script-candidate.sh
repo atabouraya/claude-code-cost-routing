@@ -27,7 +27,8 @@ umask 077
 AT=${COST_ROUTING_SHAPE_AT:-3}
 AGAIN=${COST_ROUTING_SHAPE_AGAIN:-10}
 DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
-LOG=${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}
+# A new file name: earlier versions wrote more than a label to shapes.tsv.
+LOG=${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes-v2.tsv}
 MAXLINES=${COST_ROUTING_SHAPE_MAXLINES:-20000}
 
 IN=$(cat)
@@ -49,7 +50,7 @@ esac
 #   - scanning stops at the first unquoted newline, at a comment, and at a
 #     here-document or here-string marker
 #   - a redirection and its target are dropped
-# What is then written, and nothing else:
+# The simplified command, which is hashed for the fingerprint and never written, keeps:
 #   - the command word of each command (its base name, if it looks like a name)
 #   - NAME= for an assignment placed before the command word
 #   - one subcommand, for well-known tools, if it is in the fixed list below
@@ -57,7 +58,8 @@ esac
 # Every other word becomes the placeholder A.
 WORDS="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/shape-words.txt"
 # The whole command is capped, not each line; what is past the cap is not read.
-PAIR=$(printf '%s' "$CMD" | head -c 4000 | awk -v words="$WORDS" '
+# Bytes, not characters: the cap may cut a character in half, which must not matter.
+PAIR=$(printf '%s' "$CMD" | LC_ALL=C head -c 4000 | LC_ALL=C awk -v words="$WORDS" '
   function flush() {
     if (!has) return
     if (skipnext) skipnext = 0
@@ -196,7 +198,10 @@ esac
 [ "${#SHAPE}" -lt 8 ] && exit 0
 case "$SHAPE" in *' '*) ;; *) exit 0 ;; esac   # single token, nothing to script
 
-HASH=$(printf '%s' "$SHAPE" | shasum -a 256 2>/dev/null | cut -c1-12)
+if command -v shasum >/dev/null 2>&1; then HASH=$(printf '%s' "$SHAPE" | shasum -a 256 2>/dev/null | cut -c1-12)
+elif command -v sha256sum >/dev/null 2>&1; then HASH=$(printf '%s' "$SHAPE" | sha256sum 2>/dev/null | cut -c1-12)
+else HASH=$(printf '%s' "$SHAPE" | cksum 2>/dev/null | awk '{ printf "%012d", $1 }'); fi
+case "$HASH" in *[!0-9a-f]*) HASH="" ;; esac
 [ -z "$HASH" ] && exit 0
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0

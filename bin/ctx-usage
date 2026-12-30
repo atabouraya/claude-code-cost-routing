@@ -15,7 +15,7 @@ CONFIG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 DATA="${COST_ROUTING_DATA:-$CONFIG/cost-routing}"
 PROJECTS="$CONFIG/projects"
 LEDGER="$DATA/telemetry/budget.jsonl"
-SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}"
+SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes-v2.tsv}"
 
 # Claude Code writes several transcript lines for one response, each repeating the same
 # usage. Every response is therefore counted once, by its message id (the last line for
@@ -73,6 +73,7 @@ fi
 if [ "${1:-}" = "--shapes" ]; then
   [ -f "$SHAPES" ] || { echo "no shape ledger yet: $SHAPES"; exit 0; }
   N="${2:-15}"
+  case "$N" in ''|*[!0-9]*|0) N=15 ;; esac
   AT=${COST_ROUTING_SHAPE_AT:-3}
   runs=$(wc -l < "$SHAPES" | tr -d ' ')
   distinct=$(cut -f2 "$SHAPES" | sort -u | wc -l | tr -d ' ')

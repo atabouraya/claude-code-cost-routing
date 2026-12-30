@@ -94,10 +94,12 @@ EOF
 If the guard still denies the dispatch, its message gives the exact manifest path for this
 session: write the same lines there.
 
-Write it exactly this way, because the guard refuses a manifest it cannot read exactly:
-one line per worker, then the files or folders it owns, separated by spaces, as paths
-relative to the project. No absolute paths, no `..`, no patterns such as `src/*.ts`. A
-folder owns everything inside it.
+Write it exactly this way, because the guard refuses a manifest in any other form: one
+line per worker, starting with the worker's name, then the files or folders it owns,
+separated by spaces, as paths relative to the project. Paths use letters, digits and
+`. _ / @ + -` only: no absolute paths, no `..`, no patterns such as `src/*.ts`, no
+quotes, no line ranges. A folder owns everything inside it. Lines starting with `#`
+are comments.
 
 The plugin's `dispatch-guard` hook denies a second concurrent **writer** dispatch when that file
 is absent or refused, or when it gives the same file or folder to two workers — the guard's whole purpose is to catch a fan-out that never thought about
