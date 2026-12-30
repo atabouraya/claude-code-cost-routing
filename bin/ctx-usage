@@ -17,15 +17,37 @@ PROJECTS="$CONFIG/projects"
 LEDGER="$DATA/telemetry/budget.jsonl"
 SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}"
 
-acct() { # $1 = transcript path -> tsv: reqs cr cw in out peak avg
-  jq -r 'select(.message.usage != null)
-         | [ (.message.usage.input_tokens // 0),
-             (.message.usage.cache_creation_input_tokens // 0),
-             (.message.usage.cache_read_input_tokens // 0),
-             (.message.usage.output_tokens // 0) ] | @tsv' "$1" 2>/dev/null \
-  | awk 'BEGIN{FS="\t"}
-    {r++; i+=$1; cw+=$2; cr+=$3; o+=$4; c=$1+$2+$3; s+=c; if(c>p)p=c}
-    END{ if(r>0) printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", r, cr, cw, i, o, p, s/r }'
+# Claude Code writes several transcript lines for one response, each repeating the same
+# usage. Every response is therefore counted once, by its message id (the last line for
+# an id wins, since that is the complete one).
+USAGE_JQ='select(.message.usage != null)
+  | [ (.message.id // .uuid // ""),
+      (.message.usage.input_tokens // 0),
+      (.message.usage.cache_creation_input_tokens // 0),
+      (.message.usage.cache_read_input_tokens // 0),
+      (.message.usage.output_tokens // 0) ] | @tsv'
+DEDUPE_AWK='BEGIN{FS="\t"}
+  { id=$1; if (id=="") id="row" NR
+    if (!(id in seen)) { order[++n]=id; seen[id]=1 }
+    a[id]=$2; b[id]=$3; c[id]=$4; d[id]=$5 }'
+
+acct() { # $@ = transcript paths -> tsv: reqs cr cw in out peak avg
+  jq -r "$USAGE_JQ" "$@" 2>/dev/null \
+  | awk "$DEDUPE_AWK"'
+    END{ for (k=1;k<=n;k++) { id=order[k]; r++; i+=a[id]; cw+=b[id]; cr+=c[id]; o+=d[id]
+                               x=a[id]+b[id]+c[id]; s+=x; if (x>p) p=x }
+         if (r>0) printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", r, cr, cw, i, o, p, s/r }'
+}
+
+# Workers keep their own transcripts beside the session, and their tokens are spent too.
+workers_total() { # $1 = session transcript -> "<files> <tokens>"
+  local dir="${1%.jsonl}/subagents" files res
+  [ -d "$dir" ] || { echo "0 0"; return; }
+  files=$(find "$dir" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')
+  [ "$files" -gt 0 ] 2>/dev/null || { echo "0 0"; return; }
+  res=$(find "$dir" -name '*.jsonl' -print0 2>/dev/null | xargs -0 jq -r "$USAGE_JQ" 2>/dev/null \
+        | awk "$DEDUPE_AWK"' END{ for (k=1;k<=n;k++) { id=order[k]; t+=a[id]+b[id]+c[id]+d[id] } printf "%d", t }')
+  echo "$files ${res:-0}"
 }
 
 human() { awk '{ if($1>=1e9) printf "%.2fB", $1/1e9;
@@ -67,21 +89,26 @@ fi
 if [ "${1:-}" = "--file" ]; then
   F="${2:?usage: ctx-usage --file <transcript.jsonl>}"
   [ -f "$F" ] || { echo "no such file: $F"; exit 1; }
-  read -r reqs cr cw inp out peak avg < <(acct "$F")
+  res=$(acct "$F")
+  [ -n "$res" ] || { echo "no usage recorded in: $F"; exit 0; }
+  IFS=$'\t' read -r reqs cr cw inp out peak avg <<< "$res"
   tot=$((cr+cw+inp+out))
+  read -r wfiles wtok <<< "$(workers_total "$F")"
   echo "transcript : $F"
   echo "requests   : $reqs"
   echo "cache_read : $(human $cr)   ($(awk -v a=$cr -v b=$tot 'BEGIN{printf "%.1f", 100*a/b}')% of all tokens)"
   echo "cache_write: $(human $cw)"
   echo "input      : $(human $inp)"
   echo "output     : $(human $out)   ($(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')%)"
-  echo "TOTAL      : $(human $tot)"
+  echo "this session: $(human $tot)"
+  echo "workers    : $(human $wtok)   ($wfiles worker transcripts)"
+  echo "TOTAL      : $(human $((tot+wtok)))"
   echo "peak ctx   : $peak"
-  echo "avg ctx    : $avg   <- this number times requests IS the bill"
+  echo "avg ctx    : $avg   <- this number times requests is the token count"
   echo
   echo "context carried, by decile of the session:"
-  jq -r 'select(.message.usage != null)
-         | ((.message.usage.input_tokens//0)+(.message.usage.cache_creation_input_tokens//0)+(.message.usage.cache_read_input_tokens//0))' "$F" 2>/dev/null \
+  jq -r "$USAGE_JQ" "$F" 2>/dev/null \
+    | awk "$DEDUPE_AWK"' END{ for (k=1;k<=n;k++) { id=order[k]; print a[id]+b[id]+c[id] } }' \
     | awk -v n="$reqs" '{a[NR]=$1} END{ for(d=1;d<=10;d++){
         lo=int((d-1)*n/10)+1; hi=int(d*n/10); s=0; c=0;
         for(j=lo;j<=hi;j++){s+=a[j];c++}
@@ -93,7 +120,7 @@ fi
 
 FILTER="${1:-}"
 echo "=== sessions by total tokens ==="
-printf "%-10s %-34s %7s %9s %9s %9s\n" "TOTAL" "PROJECT" "REQS" "AVG_CTX" "PEAK" "OUT%"
+printf "%-10s %-34s %7s %9s %9s %9s %9s\n" "TOTAL" "PROJECT" "REQS" "AVG_CTX" "PEAK" "WORKERS" "OUT%"
 for d in "$PROJECTS"/*/; do
   proj=$(basename "$d")
   [ -n "$FILTER" ] && [[ "$proj" != *"$FILTER"* ]] && continue
@@ -101,15 +128,18 @@ for d in "$PROJECTS"/*/; do
     [ -f "$f" ] || continue
     res=$(acct "$f"); [ -z "$res" ] && continue
     IFS=$'\t' read -r reqs cr cw inp out peak avg <<< "$res"
-    tot=$((cr+cw+inp+out))
+    read -r wfiles wtok <<< "$(workers_total "$f")"
+    tot=$((cr+cw+inp+out+wtok))
     short=$(echo "$proj" | sed -E 's/^-(Users|home)-[^-]+-//' | cut -c1-34)
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$tot" "$short" "$reqs" "$avg" "$peak" "$out" "$(basename "$f" .jsonl | cut -c1-8)"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$tot" "$short" "$reqs" "$avg" "$peak" "$wtok" "$out" "$(basename "$f" .jsonl | cut -c1-8)"
   done
-done | sort -rn | head -15 | while IFS=$'\t' read -r tot short reqs avg peak out sid; do
-  printf "%-10s %-34s %7s %9s %9s %8.2f%%  %s\n" \
-    "$(human $tot)" "$short" "$reqs" "$avg" "$peak" \
+done | sort -rn | head -15 | while IFS=$'\t' read -r tot short reqs avg peak wtok out sid; do
+  printf "%-10s %-34s %7s %9s %9s %9s %8.2f%%  %s\n" \
+    "$(human $tot)" "$short" "$reqs" "$avg" "$peak" "$(human $wtok)" \
     "$(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')" "$sid"
 done
 echo
-echo "Rule of thumb: total ≈ requests × avg_ctx. Halve avg_ctx or halve requests,"
-echo "halve the bill. Output % shows how little the model's writing costs you."
+echo "TOTAL includes the session's workers. REQS, AVG_CTX and PEAK are the main session's."
+echo "Rule of thumb: tokens ≈ requests × avg_ctx. Halve either and the token count halves."
+echo "Tokens are not money: each model has its own price, and re-read context is billed"
+echo "at a fraction of the input price."
