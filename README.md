@@ -1,2 +1,229 @@
 # claude-code-cost-routing
-A Claude Code setup that cuts token spend: route each task to the cheapest model that can do it, keep context small, and guard pushes and secrets with hooks.
+
+A Claude Code plugin that cuts token spend. It routes each task to the cheapest model
+that can do it and keeps the main session's context small.
+
+## The idea
+
+A session's bill is `requests × context carried`. Every tool call re-sends the whole
+conversation, so most of the spend is re-reading what is already there. The plugin acts
+on that in two ways:
+
+- **Route work down.** The main session keeps the judgment and hands executable work to
+  a pinned worker on a cheaper model.
+- **Keep context flat.** Wide reading goes to a worker, bulk data goes to a file, and
+  repeated commands become scripts.
+
+
+## The decision tree
+
+```mermaid
+flowchart TD
+    A["You send a message"] --> B{"A repeated, mechanical job<br/>a script could do?"}
+    B -- Yes --> B1["Script it<br/>no model needed"]
+    B -- No --> C{"Can a developer tool<br/>answer it exactly?"}
+    C -- Yes --> C1["Run the tool<br/>no model needed"]
+    C -- No --> D{"Only waiting on<br/>a build or deploy?"}
+    D -- Yes --> D1["Run it in the background"]
+    D -- No --> E{"A spec or backlog of<br/>several separate jobs?"}
+    E -- Yes --> E1["orchestrate skill:<br/>task table, then workers"]
+    E -- No --> F{"Can a command prove<br/>the job is done?"}
+    F -- No --> O
+    F -- Yes --> G{"One obvious way,<br/>no design choice?"}
+    G -- No --> O
+    G -- Yes --> H{"Local and easy to undo?"}
+    H -- No --> O
+    H -- Yes --> I{"Only finding or<br/>compressing?"}
+    I -- Yes --> I1["Haiku: scout or digest"]
+    I -- No --> I2["Sonnet: grunt or builder"]
+    O["Opus: the main session,<br/>or architect"] --> P{"Opus already failed, expensive to undo,<br/>or must be held in mind all at once?"}
+    P -- Yes --> P1["Fable: oracle, one question"]
+    P -- No --> P2["Stay on Opus"]
+```
+
+[docs/setup-decision-tree.html](docs/setup-decision-tree.html) is the full version, with
+the meaning of each question, examples and the exact rule behind it. GitHub shows that
+file as source, so download it and open it in a browser.
+
+## Without this plugin: what Claude Code does by default
+
+| | Claude Code by default | With this plugin |
+|---|---|---|
+| **Main model** | Set by your plan or your own choice, Opus on most plans. It stays on that model for the whole session. | The same. The rules assume an Opus main session. |
+| **Helpers' model** | A subagent with no model of its own inherits the main session's model, so delegated work runs at the main model's price. | Each worker is pinned: Haiku for finding and compressing, Sonnet for specified edits, Opus or Fable only for judgment. |
+| **When to delegate** | Left to Claude's judgment, from the task and each agent's description. There is no cost rule. | First "is a model needed at all?", then three questions that pick the cheapest model that can do the job. |
+| **Built-in helpers** | `Explore` and `Plan` (cannot edit) and `general-purpose` (can edit). | Adds six narrower workers, each with one job and a fixed model and effort. |
+| **Two helpers editing the same file** | Nothing prevents it. Running a helper in its own git worktree is available, but you have to ask for it. | A second concurrent worker that can edit is blocked until file ownership is written down. |
+| **Effort** | Medium by default on current models, the same for every task. | Each worker has its own effort level, and the rules tie effort to how ambiguous the task is. |
+| **Context growth** | Everything the main session reads stays in the conversation and is re-sent on every step, until auto-compaction summarises it. A helper returns only its final report. | The same mechanics. The rules push wide reading to workers and bulk data to files, so the main conversation grows more slowly. |
+| **Caching** | Automatic. Re-sent context is billed at a small fraction of the input price. | Unchanged. The plugin reduces how much is carried, not the price of carrying it. |
+| **Repeated commands** | No notice. | A note once the same command shape has run three times. |
+| **Measuring** | `/usage` and `/context` for the current session. | `ctx-usage` ranks sessions across projects and shows how one session's context grew. |
+
+List prices per million tokens when this was written (30 December 2026). Check the
+[pricing page](https://platform.claude.com/docs/en/about-claude/pricing) for current ones.
+
+| Model | Input | Output | Cache read |
+|---|---|---|---|
+| Haiku 5.5 (prompts up to 100K) | $0.10 | $0.50 | $0.01 |
+| Sonnet 5.6 | $2 | $10 | $0.10 |
+| Opus 5.6 | $4 | $20 | $0.20 |
+| Fable 5.2 | $8 | $40 | $0.20 |
+
+So a job handed to a Sonnet worker costs half of what the same tokens cost on Opus, and
+far less on Haiku. Handing it to an unpinned helper saves nothing on price, because that
+helper runs on Opus too.
+
+## What you get
+
+| Piece | What it does |
+|---|---|
+| `scout` (Haiku) | Finds things: paths, symbols, line ranges. Read-only. |
+| `digest` (Haiku) | Compresses a large file on disk into a short digest file. |
+| `grunt` (Sonnet) | Mechanical edits with a command that proves them. |
+| `builder` (Sonnet) | One bounded, specified piece, with tests as the judge. |
+| `architect` (Opus) | One hard judgment call. Read-only. |
+| `oracle` (Fable) | One question that Opus failed on, is expensive to undo, or must be held in mind all at once. Read-only. |
+| `orchestrate` skill | Turns a spec or backlog into a task table with file ownership, then dispatches. |
+| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. |
+| `script-candidate` hook | Points out a command shape once it has repeated three times. Advice only. |
+| `session-ledger` hook | Appends one line per session: final context size and transcript size. |
+| `ctx-usage` | Shows where sessions' tokens went, from local transcripts. |
+
+## Install
+
+```bash
+claude plugin marketplace add atabouraya/claude-code-cost-routing
+```
+
+```bash
+claude plugin install cost-routing@claude-code-cost-routing
+```
+
+The hooks and `ctx-usage` need `bash` and `jq`.
+
+## Two things a plugin cannot install
+
+Do these once by hand.
+
+**1. The rules.** A plugin's instruction file is not loaded automatically. Copy
+[rules/cost-routing.md](rules/cost-routing.md) somewhere stable and import it from your
+own `~/.claude/CLAUDE.md` (all projects) or a project's `CLAUDE.md` (that project only):
+
+```
+@~/.claude/rules/cost-routing.md
+```
+
+**2. Model defaults.** The routing assumes an Opus main session and Sonnet as the default
+for unpinned subagents. In `settings.json`:
+
+```json
+{ "model": "opus", "env": { "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet" } }
+```
+
+## Changing or overriding the rules
+
+The rules are plain text that Claude is asked to follow. Nothing enforces them, so you
+change behaviour by changing the text.
+
+- **Edit your copy.** The file you copied is yours. Delete a section, change the three
+  routing questions, or reword anything. Plugin updates never touch your copy, so compare
+  it with [rules/cost-routing.md](rules/cost-routing.md) after an update if you want the
+  new wording.
+- **Override for one project.** Write the different rule in that project's `CLAUDE.md`.
+  The rules file tells Claude that a project's own instructions win. For example:
+
+  ```
+  In this repo, use builder for all edits, including mechanical ones.
+  ```
+
+- **Override for one request.** Say it in your message ("use Opus for this", "do this
+  yourself, no workers"). Your message outranks the rules file.
+- **Change a worker.** Workers are dispatched as `cost-routing:<name>`. To change one's
+  model or tools, copy its file from [agents/](agents/) into your project's
+  `.claude/agents/` or your own `~/.claude/agents/`, edit it, and name that worker in
+  your rules. Editing the installed plugin's copy works until the next update replaces it.
+- **Turn a hook off.** Use the variables under [Settings](#settings).
+
+## Measuring
+
+`ctx-usage` reads the transcripts Claude Code keeps on disk. It reports tokens, not money.
+
+```bash
+ctx-usage
+```
+
+```bash
+ctx-usage --file <transcript.jsonl>
+```
+
+```bash
+ctx-usage --shapes
+```
+
+The first ranks sessions by total tokens, the second shows how one session's context
+grew, and the third lists the command shapes that repeat most.
+
+## Where data goes
+
+Everything the plugin writes lives under one directory:
+`$CLAUDE_CONFIG_DIR/cost-routing` (by default `~/.claude/cost-routing`). Set
+`COST_ROUTING_DATA` to move it.
+
+| Path | Contents |
+|---|---|
+| `telemetry/shapes.tsv` | Command shapes, with values and paths stripped |
+| `telemetry/budget.jsonl` | One line per finished session |
+| `state/dispatch/` | In-flight worker markers and ownership manifests |
+
+## Settings
+
+| Variable | Effect |
+|---|---|
+| `COST_ROUTING_DATA` | Data directory |
+| `COST_ROUTING_DISPATCH_OFF` | Set to turn the one-writer guard off |
+| `COST_ROUTING_DISPATCH_TTL` | Seconds before a stale worker marker is dropped (default 1800) |
+| `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
+| `COST_ROUTING_SHAPE_AT` | Repeats before the nudge (default 3) |
+| `COST_ROUTING_LEDGER_OFF` | Set to turn the session ledger off |
+
+## Limits
+
+- `oracle` is pinned to Fable. If your plan has no Fable access, change `model:` in
+  [agents/oracle.md](agents/oracle.md) or leave the worker unused.
+- The one-writer guard knows this plugin's workers and your project and personal agents.
+  It cannot see another plugin's agents, so it lets those through.
+- The one-writer guard checks the ownership you declare, not what workers do. It refuses
+  a manifest that lists one file under two workers, but it cannot see which files a
+  worker goes on to edit. Once a valid manifest exists, the guard stays open for the rest
+  of that session.
+- A block from the one-writer guard is displayed by Claude Code as a "hook error". That
+  is the block working, not a crash; the message after it says what to do.
+- The script nudge ignores very short commands, such as `jq -c '.' file`, so that
+  everyday commands do not trigger it.
+- The hooks are written for macOS and Linux shells.
+- The size of the saving has not been measured. The table above says what changes, not
+  how much you will save. Use `ctx-usage` before and after to see for yourself.
+- The plugin ships no safety hooks. Guarding secrets and pushes is left to your own
+  settings.
+
+## Development
+
+```bash
+bash tests/hook-tests.sh
+```
+
+```bash
+claude plugin validate .
+```
+
+```bash
+claude --plugin-dir .
+```
+
+[scripts/claude-preset](scripts/claude-preset) is an optional terminal launcher that
+starts a session at a model and effort preset (`find`, `mech`, `build`, `think`, `gate`).
+
+## License
+
+MIT

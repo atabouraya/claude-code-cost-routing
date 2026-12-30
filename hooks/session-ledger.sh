@@ -1,0 +1,39 @@
+#!/bin/bash
+# SessionEnd — one light ledger line per session.
+#
+# Deliberately cheap: records the final context size from the tail of the transcript
+# rather than walking it. Full accounting is `ctx-usage`, run on demand.
+set -uo pipefail
+
+[ -n "${COST_ROUTING_LEDGER_OFF:-}" ] && exit 0
+DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
+
+IN=$(cat)
+SID=$(printf '%s' "$IN" | jq -r '.session_id // "unknown"' 2>/dev/null)
+TRANSCRIPT=$(printf '%s' "$IN" | jq -r '.transcript_path // empty' 2>/dev/null)
+CWD=$(printf '%s' "$IN" | jq -r '.cwd // "unknown"' 2>/dev/null)
+
+FINAL=0; SIZE=0
+if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
+  SIZE=$(wc -c < "$TRANSCRIPT" 2>/dev/null | tr -d ' ')
+  FINAL=$(tail -n 60 "$TRANSCRIPT" 2>/dev/null \
+    | jq -s 'map(select(.message.usage != null)) | last
+             | if . == null then 0
+               else (.message.usage.input_tokens // 0)
+                  + (.message.usage.cache_creation_input_tokens // 0)
+                  + (.message.usage.cache_read_input_tokens // 0)
+               end' 2>/dev/null) || FINAL=0
+fi
+[ -z "$FINAL" ] || [ "$FINAL" = "null" ] && FINAL=0
+
+LEDGER="$DATA/telemetry/budget.jsonl"
+mkdir -p "$(dirname "$LEDGER")" 2>/dev/null || exit 0
+jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg sid "$SID" --arg cwd "$CWD" \
+       --argjson final "${FINAL:-0}" --argjson size "${SIZE:-0}" \
+  '{ts:$ts, event:"session_end", session:$sid, cwd:$cwd,
+    final_context:$final, transcript_bytes:$size}' \
+  >> "$LEDGER" 2>/dev/null
+
+# The one-writer guard's markers for this session are no longer needed.
+rm -rf "$DATA/state/dispatch/$SID" "$DATA/state/dispatch/$SID.manifest" 2>/dev/null
+exit 0

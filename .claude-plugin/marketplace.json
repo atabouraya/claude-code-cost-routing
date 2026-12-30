@@ -1,0 +1,14 @@
+{
+  "name": "claude-code-cost-routing",
+  "description": "The cost-routing plugin for Claude Code.",
+  "owner": {
+    "name": "atabouraya"
+  },
+  "plugins": [
+    {
+      "name": "cost-routing",
+      "source": "./",
+      "description": "Model routing, pinned workers and a one-writer guard that cut Claude Code token spend."
+    }
+  ]
+}

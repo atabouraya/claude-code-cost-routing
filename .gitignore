@@ -1,0 +1,10 @@
+.env
+.env.*
+*.env
+settings.local.json
+state/
+backups/
+telemetry/
+cache/
+*.jsonl
+.DS_Store

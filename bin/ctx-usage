@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# ctx-usage — where did a session's tokens actually go?
+#
+# Answers the question that is otherwise pure forensics. Runs entirely in the
+# shell: reading its output costs a few hundred tokens, not a transcript.
+#
+#   ctx-usage                 top 15 sessions across all projects, by total tokens
+#   ctx-usage <project-sub>   sessions for projects matching a substring
+#   ctx-usage --file <path>   one transcript, with a growth curve
+#   ctx-usage --ledger        recent entries from the budget ledger
+#   ctx-usage --shapes [n]    command shapes by repeat count — what to script next
+set -uo pipefail
+
+CONFIG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+DATA="${COST_ROUTING_DATA:-$CONFIG/cost-routing}"
+PROJECTS="$CONFIG/projects"
+LEDGER="$DATA/telemetry/budget.jsonl"
+SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}"
+
+acct() { # $1 = transcript path -> tsv: reqs cr cw in out peak avg
+  jq -r 'select(.message.usage != null)
+         | [ (.message.usage.input_tokens // 0),
+             (.message.usage.cache_creation_input_tokens // 0),
+             (.message.usage.cache_read_input_tokens // 0),
+             (.message.usage.output_tokens // 0) ] | @tsv' "$1" 2>/dev/null \
+  | awk 'BEGIN{FS="\t"}
+    {r++; i+=$1; cw+=$2; cr+=$3; o+=$4; c=$1+$2+$3; s+=c; if(c>p)p=c}
+    END{ if(r>0) printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", r, cr, cw, i, o, p, s/r }'
+}
+
+human() { awk '{ if($1>=1e9) printf "%.2fB", $1/1e9;
+                 else if($1>=1e6) printf "%.0fM", $1/1e6;
+                 else if($1>=1e3) printf "%.0fK", $1/1e3;
+                 else printf "%d", $1 }' <<< "$1"; }
+
+if [ "${1:-}" = "--ledger" ]; then
+  [ -f "$LEDGER" ] || { echo "no ledger yet: $LEDGER"; exit 0; }
+  echo "=== budget ledger (last 25) ==="
+  tail -n 25 "$LEDGER" | jq -r 'select(.event == "session_end")
+     | [.ts, (.final_context//0|tostring), ((.transcript_bytes//0)/1024|floor|tostring) + "K", (.cwd//"")] | @tsv' \
+    | { printf 'ENDED\tFINAL_CONTEXT\tTRANSCRIPT\tFOLDER\n'; cat; } | column -t -s$'\t'
+  exit 0
+fi
+
+if [ "${1:-}" = "--shapes" ]; then
+  [ -f "$SHAPES" ] || { echo "no shape ledger yet: $SHAPES"; exit 0; }
+  N="${2:-15}"
+  AT=${COST_ROUTING_SHAPE_AT:-3}
+  runs=$(wc -l < "$SHAPES" | tr -d ' ')
+  distinct=$(cut -f3 "$SHAPES" | sort -u | wc -l | tr -d ' ')
+  echo "=== command shapes by repeat count (top $N of $distinct distinct, $runs runs) ==="
+  printf "%7s  %-6s  %s\n" "RUNS" "FIRST" "SHAPE"
+  awk -F'\t' '{ c[$3]++; if (!($3 in f)) f[$3]=$1 }
+              END { for (s in c) printf "%d\t%s\t%s\n", c[s], substr(f[s],6,5), s }' "$SHAPES" \
+    | sort -rn | head -n "$N" \
+    | while IFS=$'\t' read -r n first shape; do
+        mark=" "; [ "$n" -ge "$AT" ] && mark="*"
+        printf "%7s%s %-6s  %s\n" "$n" "$mark" "$first" "$(printf '%s' "$shape" | cut -c1-92)"
+      done
+  echo
+  echo "* = past the note threshold ($AT). A shape that keeps climbing and is pure plumbing"
+  echo "belongs in the project's .claude/scripts/ — see the script-first rule. Values, paths and"
+  echo "numbers are stripped, so one line here is every run of that command, whatever its args."
+  exit 0
+fi
+
+if [ "${1:-}" = "--file" ]; then
+  F="${2:?usage: ctx-usage --file <transcript.jsonl>}"
+  [ -f "$F" ] || { echo "no such file: $F"; exit 1; }
+  read -r reqs cr cw inp out peak avg < <(acct "$F")
+  tot=$((cr+cw+inp+out))
+  echo "transcript : $F"
+  echo "requests   : $reqs"
+  echo "cache_read : $(human $cr)   ($(awk -v a=$cr -v b=$tot 'BEGIN{printf "%.1f", 100*a/b}')% of all tokens)"
+  echo "cache_write: $(human $cw)"
+  echo "input      : $(human $inp)"
+  echo "output     : $(human $out)   ($(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')%)"
+  echo "TOTAL      : $(human $tot)"
+  echo "peak ctx   : $peak"
+  echo "avg ctx    : $avg   <- this number times requests IS the bill"
+  echo
+  echo "context carried, by decile of the session:"
+  jq -r 'select(.message.usage != null)
+         | ((.message.usage.input_tokens//0)+(.message.usage.cache_creation_input_tokens//0)+(.message.usage.cache_read_input_tokens//0))' "$F" 2>/dev/null \
+    | awk -v n="$reqs" '{a[NR]=$1} END{ for(d=1;d<=10;d++){
+        lo=int((d-1)*n/10)+1; hi=int(d*n/10); s=0; c=0;
+        for(j=lo;j<=hi;j++){s+=a[j];c++}
+        if(c>0){ v=s/c; bars=int(v/20000);
+          printf "  %3d%%  %8d  ", d*10, v;
+          for(k=0;k<bars && k<40;k++) printf "#"; printf "\n" } } }'
+  exit 0
+fi
+
+FILTER="${1:-}"
+echo "=== sessions by total tokens ==="
+printf "%-10s %-34s %7s %9s %9s %9s\n" "TOTAL" "PROJECT" "REQS" "AVG_CTX" "PEAK" "OUT%"
+for d in "$PROJECTS"/*/; do
+  proj=$(basename "$d")
+  [ -n "$FILTER" ] && [[ "$proj" != *"$FILTER"* ]] && continue
+  for f in "$d"*.jsonl; do
+    [ -f "$f" ] || continue
+    res=$(acct "$f"); [ -z "$res" ] && continue
+    IFS=$'\t' read -r reqs cr cw inp out peak avg <<< "$res"
+    tot=$((cr+cw+inp+out))
+    short=$(echo "$proj" | sed -E 's/^-(Users|home)-[^-]+-//' | cut -c1-34)
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$tot" "$short" "$reqs" "$avg" "$peak" "$out" "$(basename "$f" .jsonl | cut -c1-8)"
+  done
+done | sort -rn | head -15 | while IFS=$'\t' read -r tot short reqs avg peak out sid; do
+  printf "%-10s %-34s %7s %9s %9s %8.2f%%  %s\n" \
+    "$(human $tot)" "$short" "$reqs" "$avg" "$peak" \
+    "$(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')" "$sid"
+done
+echo
+echo "Rule of thumb: total ≈ requests × avg_ctx. Halve avg_ctx or halve requests,"
+echo "halve the bill. Output % shows how little the model's writing costs you."
