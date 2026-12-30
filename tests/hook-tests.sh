@@ -1,0 +1,213 @@
+#!/bin/bash
+# Exercises the plugin's hooks. Reads no secrets — only checks the guards' verdicts.
+# Runs against this checkout and a throwaway data directory, never the installed plugin.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+H="$ROOT/hooks"
+export COST_ROUTING_DATA=$(mktemp -d)
+export CLAUDE_PLUGIN_ROOT="$ROOT"
+export COST_ROUTING_AGENT_DIR="$ROOT/agents"
+trap 'rm -rf "$COST_ROUTING_DATA"' EXIT
+pass=0; fail=0
+
+echo "=== dispatch-guard (one writer at a time) ==="
+rm -rf "$COST_ROUTING_DATA/state/dispatch" 2>/dev/null
+dg() { # $1 event, $2 sid, $3 subagent_type, $4 tool_use_id, $5 extra json
+  printf '{"hook_event_name":"%s","session_id":"%s","tool_name":"Agent","tool_use_id":"%s","tool_input":{"subagent_type":"%s"}%s}' \
+    "$1" "$2" "$4" "$3" "${5:-}" | "$H/dispatch-guard.sh"
+}
+
+# Read-only workers are the parallelism worth having: never blocked, however many.
+o=$(dg PreToolUse x1 scout t1); o=$(dg PreToolUse x1 scout t2)
+o=$(dg PreToolUse x1 digest t3); o=$(dg PreToolUse x1 architect t4)
+[ -z "$o" ] && { echo "  ok   read-only workers fan out freely"; pass=$((pass+1)); } || { echo "  FAIL blocked a non-writer: $o"; fail=$((fail+1)); }
+
+# One writer is fine. A SECOND concurrent writer, with no ownership recorded, is not.
+o=$(dg PreToolUse x2 builder w1)
+[ -z "$o" ] && { echo "  ok   first writer dispatch allowed"; pass=$((pass+1)); } || { echo "  FAIL first writer blocked: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse x2 grunt w2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   second CONCURRENT writer denied"; pass=$((pass+1)); } || { echo "  FAIL two writers allowed with no manifest: $o"; fail=$((fail+1)); }
+echo "$o" | grep -q 'manifest' && { echo "  ok   denial says how to proceed"; pass=$((pass+1)); } || { echo "  FAIL denial gives no way out: $o"; fail=$((fail+1)); }
+
+# A writer that has RETURNED is not concurrent. PostToolUse must clear it.
+o=$(dg PostToolUse x2 builder w1)
+[ -z "$o" ] && { echo "  ok   PostToolUse is silent"; pass=$((pass+1)); } || { echo "  FAIL PostToolUse spoke: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse x2 grunt w3)
+[ -z "$o" ] && { echo "  ok   a writer may follow one that returned (sequential is fine)"; pass=$((pass+1)); } || { echo "  FAIL sequential writers blocked: $o"; fail=$((fail+1)); }
+
+# A recorded file-ownership manifest is the declaration that fan-out was thought about.
+mkdir -p "$COST_ROUTING_DATA/state/dispatch"
+printf 'builder\tsrc/a.ts\ngrunt\tsrc/b.ts\n' > "$COST_ROUTING_DATA/state/dispatch/x3.manifest"
+o=$(dg PreToolUse x3 builder m1); o=$(dg PreToolUse x3 grunt m2)
+[ -z "$o" ] && { echo "  ok   a manifest permits parallel writers"; pass=$((pass+1)); } || { echo "  FAIL manifest ignored: $o"; fail=$((fail+1)); }
+: > "$COST_ROUTING_DATA/state/dispatch/x4.manifest"
+o=$(dg PreToolUse x4 builder n1); o=$(dg PreToolUse x4 grunt n2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   an EMPTY manifest is not a decision"; pass=$((pass+1)); } || { echo "  FAIL empty manifest accepted: $o"; fail=$((fail+1)); }
+
+# Fail OPEN on everything it cannot read.
+o=$(dg PreToolUse x5 builder f1); o=$(dg PreToolUse x5 no-such-agent f2)
+[ -z "$o" ] && { echo "  ok   unknown agent fails open"; pass=$((pass+1)); } || { echo "  FAIL blocked an unknown agent: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse x6 builder g1); o=$(dg PreToolUse x6 "../../etc/passwd" g2)
+[ -z "$o" ] && { echo "  ok   a path-shaped agent name fails open"; pass=$((pass+1)); } || { echo "  FAIL path traversal not failed open: $o"; fail=$((fail+1)); }
+o=$(printf '{"hook_event_name":"PreToolUse","session_id":"x7"}' | "$H/dispatch-guard.sh")
+[ -z "$o" ] && { echo "  ok   a payload with no agent fails open"; pass=$((pass+1)); } || { echo "  FAIL spoke on an empty payload: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse x8 builder h1); o=$(COST_ROUTING_DISPATCH_OFF=1 dg PreToolUse x8 grunt h2)
+[ -z "$o" ] && { echo "  ok   COST_ROUTING_DISPATCH_OFF disables it"; pass=$((pass+1)); } || { echo "  FAIL OFF ignored: $o"; fail=$((fail+1)); }
+
+# A nested dispatch from inside a worker carries the PARENT's session id. Out of scope.
+o=$(dg PreToolUse x9 builder j1); o=$(dg PreToolUse x9 grunt j2 ',"agent_id":"nested1"')
+[ -z "$o" ] && { echo "  ok   a nested dispatch is not charged to the parent"; pass=$((pass+1)); } || { echo "  FAIL nested dispatch blocked: $o"; fail=$((fail+1)); }
+
+# Writers are decided by `tools:` frontmatter, not a hardcoded list.
+grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/grunt.md" && grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/builder.md" \
+  && { echo "  ok   grunt and builder still declare Edit/Write"; pass=$((pass+1)); } || { echo "  FAIL writer agents no longer match the guard's test"; fail=$((fail+1)); }
+for a in scout architect; do
+  grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/$a.md" && { echo "  FAIL $a now declares a write tool"; fail=$((fail+1)); } || { echo "  ok   $a is still read-only"; pass=$((pass+1)); }
+done
+
+# digest DOES declare Write — writing a digest file is its output, not a mutation. It
+# opts out explicitly, and must fan out, because the context rules ask for exactly that.
+grep -qiE '^concurrency:[[:space:]]*parallel' "$ROOT/agents/digest.md" \
+  && { echo "  ok   digest declares concurrency: parallel"; pass=$((pass+1)); } || { echo "  FAIL digest lost its opt-out"; fail=$((fail+1)); }
+o=$(dg PreToolUse xa digest p1); o=$(dg PreToolUse xa digest p2); o=$(dg PreToolUse xa digest p3)
+[ -z "$o" ] && { echo "  ok   digest workers fan out despite declaring Write"; pass=$((pass+1)); } || { echo "  FAIL digest fan-out blocked: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse xb builder q1); o=$(dg PreToolUse xb grunt q2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   the opt-out did not weaken the real rule"; pass=$((pass+1)); } || { echo "  FAIL guard no longer blocks two editors: $o"; fail=$((fail+1)); }
+
+# Installed as a plugin, a worker is dispatched as <plugin>:<name>. The guard must
+# resolve that to the plugin's own agents directory, and fail open on another plugin's.
+o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xc cost-routing:builder r1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xc cost-routing:grunt r2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   plugin-prefixed writers are recognised"; pass=$((pass+1)); } || { echo "  FAIL plugin-prefixed writer not recognised: $o"; fail=$((fail+1)); }
+o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xd cost-routing:scout s1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xd cost-routing:scout s2)
+[ -z "$o" ] && { echo "  ok   plugin-prefixed read-only workers fan out"; pass=$((pass+1)); } || { echo "  FAIL plugin-prefixed reader blocked: $o"; fail=$((fail+1)); }
+o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xe other-plugin:builder u1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xe other-plugin:builder u2)
+[ -z "$o" ] && { echo "  ok   another plugin's agents fail open"; pass=$((pass+1)); } || { echo "  FAIL blocked another plugin's agent: $o"; fail=$((fail+1)); }
+
+# The skill has to be loadable and must not fire on a single edit.
+SK="$ROOT/skills/orchestrate/SKILL.md"
+[ -f "$SK" ] && head -1 "$SK" | grep -q -- '---' && { echo "  ok   orchestrate skill exists with frontmatter"; pass=$((pass+1)); } || { echo "  FAIL skill missing or malformed"; fail=$((fail+1)); }
+grep -q '^name: orchestrate' "$SK" && grep -q '^description: ' "$SK" && { echo "  ok   skill declares name and description"; pass=$((pass+1)); } || { echo "  FAIL skill frontmatter incomplete"; fail=$((fail+1)); }
+grep -qi 'Do NOT use for a single edit' "$SK" && { echo "  ok   description excludes single edits"; pass=$((pass+1)); } || { echo "  FAIL description would over-trigger"; fail=$((fail+1)); }
+
+echo
+echo "=== script-candidate ==="
+# Builds hook JSON the same way t() does. $2 overrides the tool name.
+mkjson() {
+  printf '{"tool_name":"%s","tool_input":{"command":%s},"session_id":"test"}' \
+    "${2:-Bash}" "$(jq -Rn --arg c "$1" '$c')"
+}
+SC_LOGS=""
+newlog() { l=$(mktemp -t shapes) ; : > "$l" ; SC_LOGS="$SC_LOGS $l" ; echo "$l" ; }
+ok()   { echo "  ok   PASS  $1"; pass=$((pass+1)); }
+bad()  { echo "  FAIL      $1"; fail=$((fail+1)); }
+
+L=$(newlog)
+sc() { # $1 = command, $2 = FIRE|QUIET, $3 = optional tool name
+  out=$(mkjson "$1" "${3:-Bash}" | COST_ROUTING_SHAPE_LOG="$L" "$H/script-candidate.sh")
+  if echo "$out" | grep -q 'SCRIPT CANDIDATE'; then got=FIRE; else got=QUIET; fi
+  if [ "$got" = "$2" ]; then echo "  ok   $got  $1"; pass=$((pass+1))
+  else echo "  FAIL got=$got want=$2  $1"; fail=$((fail+1)); fi
+}
+
+# silent on the first two runs, nudges on the third, silent again after
+sc "./gradlew :android:app:testDebugUnitTest --console=plain"  QUIET
+sc "./gradlew :android:app:testDebugUnitTest --console=plain"  QUIET
+sc "./gradlew :android:app:testDebugUnitTest --console=plain"  FIRE
+sc "./gradlew :android:app:testDebugUnitTest --console=plain"  QUIET
+
+# navigation and printing are never script candidates
+sc "ls -la /home/x/code/app/src"   QUIET
+sc "ls -la /home/x/code/app/lib"   QUIET
+sc "ls -la /home/x/code/app/test"  QUIET
+sc "cd /home/x/code/app && pwd"    QUIET
+sc "cd /home/x/code/lib && pwd"    QUIET
+sc "cd /home/x/code/web && pwd"    QUIET
+
+# already scripted, or one of ours: nothing left to suggest
+sc "bash .claude/scripts/audit.sh ABC-1"  QUIET
+sc "bash .claude/scripts/audit.sh ABC-2"  QUIET
+sc "bash .claude/scripts/audit.sh ABC-3"  QUIET
+sc "ctx-usage --file /tmp/t101.jsonl"  QUIET
+sc "ctx-usage --file /tmp/t102.jsonl"  QUIET
+sc "ctx-usage --file /tmp/t103.jsonl"  QUIET
+
+# a non-Bash tool is ignored outright
+sc "grep -rn pattern src" QUIET Read
+sc "grep -rn pattern src" QUIET Read
+sc "grep -rn pattern src" QUIET Read
+
+# differing literals, paths and numbers must collapse to ONE shape
+LG=$(newlog)
+scl() { mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LG" "$H/script-candidate.sh"; }
+g1=$(scl 'grep -rn "fooBar" src/main/java')
+g2=$(scl 'grep -rn "bazQux" app/src/other')
+g3=$(scl 'grep -rn "zapZip" lib/src/third')
+if echo "$g3" | grep -q 'SCRIPT CANDIDATE' && ! echo "$g1$g2" | grep -q 'SCRIPT CANDIDATE'; then
+  ok "three different greps collapse to one shape"
+else
+  bad "shape grouping: want quiet,quiet,fire across differing args"
+fi
+
+# distinct shapes must NOT be conflated
+LD=$(newlog)
+scd() { mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LD" "$H/script-candidate.sh"; }
+d1=$(scd 'grep -rn "x" src'); d2=$(scd './gradlew :app:lint'); d3=$(scd 'git log --oneline -20')
+if echo "$d1$d2$d3" | grep -q 'SCRIPT CANDIDATE'; then
+  bad "distinct shapes were conflated into one count"
+else
+  ok "three unlike commands stay three shapes"
+fi
+
+# fires at 3 and at 10, and at most twice per shape
+LT=$(newlog); fires=""
+for i in $(seq 1 12); do
+  o=$(mkjson './gradlew :app:lintDebug --console=plain' | COST_ROUTING_SHAPE_LOG="$LT" "$H/script-candidate.sh")
+  echo "$o" | grep -q 'SCRIPT CANDIDATE' && fires="${fires}${i},"
+done
+if [ "$fires" = "3,10," ]; then ok "fires at 3 and 10 only (got $fires)"
+else bad "threshold pattern: got '$fires' want '3,10,'"; fi
+
+# a literal credential must never reach the shape ledger
+LS=$(newlog)
+mkjson 'curl -H "Authorization: Bearer sk-live-9f3a2b7c1dee" https://api.example.com/v1/me' \
+  | COST_ROUTING_SHAPE_LOG="$LS" "$H/script-candidate.sh" >/dev/null
+if grep -q 'sk-live' "$LS"; then bad "quoted credential reached the shape ledger"
+else ok "quoted credential stripped before the ledger"; fi
+
+LS2=$(newlog)
+mkjson 'FIGMA_TOKEN=9f3a2b7c1dee4455 node scripts/pull-tokens.js' \
+  | COST_ROUTING_SHAPE_LOG="$LS2" "$H/script-candidate.sh" >/dev/null
+if grep -q '9f3a2b7c1dee' "$LS2"; then bad "inline env credential reached the shape ledger"
+else ok "inline env credential stripped before the ledger"; fi
+
+# the kill switch
+LO=$(newlog)
+oo=$(mkjson './gradlew :app:assembleDebug' | COST_ROUTING_SHAPE_OFF=1 COST_ROUTING_SHAPE_LOG="$LO" "$H/script-candidate.sh")
+if [ -s "$LO" ] || [ -n "$oo" ]; then bad "COST_ROUTING_SHAPE_OFF did not disable the hook"
+else ok "COST_ROUTING_SHAPE_OFF disables the hook"; fi
+
+# numbers must collapse, or a differing --limit makes every run a brand-new shape.
+# Regression: written with \b this matched nothing under BSD sed and went unnoticed,
+# because the credential tests above passed via the quoting and VAR= rules instead.
+LN=$(newlog)
+scn() { mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LN" "$H/script-candidate.sh"; }
+n1=$(scn 'git log --oneline -20')
+n2=$(scn 'git log --oneline -50')
+n3=$(scn 'git log --oneline -5')
+if echo "$n3" | grep -q 'SCRIPT CANDIDATE' && ! echo "$n1$n2" | grep -q 'SCRIPT CANDIDATE'; then
+  ok "differing numeric args collapse to one shape"
+else
+  bad "number normalisation: want quiet,quiet,fire across -20/-50/-5"
+fi
+
+# a BARE credential-shaped token — outside quotes, outside VAR= — must still be scrubbed
+LS3=$(newlog)
+mkjson 'node tool.js --api-key 9f3a2b7c1dee4455 --verbose' \
+  | COST_ROUTING_SHAPE_LOG="$LS3" "$H/script-candidate.sh" >/dev/null
+if grep -q '9f3a2b7c1dee' "$LS3"; then bad "bare credential token reached the shape ledger"
+else ok "bare credential token stripped before the ledger"; fi
+
+rm -f $SC_LOGS 2>/dev/null
+
+echo "================================"
+echo "  passed: $pass   failed: $fail"
+[ "$fail" -eq 0 ] || exit 1

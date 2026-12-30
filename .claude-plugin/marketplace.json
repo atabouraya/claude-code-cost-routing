@@ -1,0 +1,13 @@
+{
+  "name": "claude-code-cost-routing",
+  "owner": {
+    "name": "atabouraya"
+  },
+  "plugins": [
+    {
+      "name": "cost-routing",
+      "source": "./",
+      "description": "Model routing, pinned workers and a one-writer guard that cut Claude Code token spend."
+    }
+  ]
+}
