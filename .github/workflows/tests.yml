@@ -37,3 +37,6 @@ jobs:
           if grep -rnIE '/Users/[A-Za-z]|/home/[a-z]+/\.claude' --exclude-dir=.git --exclude-dir=tests --exclude-dir=.github .; then
             echo "found a personal path"; exit 1
           fi
+      - name: TEMP race diagnostic
+        if: always()
+        run: bash tests/diag.sh
