@@ -142,12 +142,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27
   if mkdir "$LOCK" 2>/dev/null; then GOT=1; break; fi
   sleep 0.05
 done
-if [ "$GOT" = 1 ]; then
-  trap 'rmdir "$LOCK" 2>/dev/null' EXIT
-else
+if [ "$GOT" != 1 ]; then
   # Could not get it in two seconds. Clear it if it is stale, and carry on unlocked.
   find "$LOCK" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
 fi
+# Released by hand at each exit below, not by an EXIT trap: some bash versions run that
+# trap when a $(...) subshell ends, which would open the lock before the count is done.
+finish() { [ "$GOT" = 1 ] && rmdir "$LOCK" 2>/dev/null; exit 0; }
 
 # One line per task: the worker, then the files it owns. A file listed under two
 # different lines is the very collision the manifest is meant to rule out, so such a
@@ -160,18 +161,18 @@ if [ -s "$MANIFEST" ]; then
                  END { for (f in dup) print f }' "$MANIFEST" 2>/dev/null \
             | sort | head -5 | tr '\n' ' ')
   OVERLAP=${OVERLAP% }
-  [ -z "$OVERLAP" ] && { : > "$DIR/$TUID" 2>/dev/null; exit 0; }
+  [ -z "$OVERLAP" ] && { : > "$DIR/$TUID" 2>/dev/null; finish; }
 fi
 
 INFLIGHT=$(find "$DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
-case "$INFLIGHT" in ''|*[!0-9]*) exit 0 ;; esac
+case "$INFLIGHT" in ''|*[!0-9]*) finish ;; esac
 
 if [ "$INFLIGHT" -ge 1 ] && [ -n "$OVERLAP" ]; then
   jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg f "$OVERLAP" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
       permissionDecisionReason:("One writer at a time: the ownership manifest lists the same file under more than one worker (" + $f + "), so it does not settle who edits what, and dispatching " + $a + " alongside a running editor risks a lost edit. Give each file to exactly one line in " + $m + " (merge the tasks, or sequence them), then dispatch again.")}}'
-  exit 0
+  finish
 fi
 
 if [ "$INFLIGHT" -ge 1 ]; then
@@ -179,8 +180,8 @@ if [ "$INFLIGHT" -ge 1 ]; then
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
       permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (agent, then the files it owns) to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Read-only workers (scout, architect, oracle) and digest are never blocked, so fan those out freely.")}}'
-  exit 0
+  finish
 fi
 
 : > "$DIR/$TUID" 2>/dev/null
-exit 0
+finish
