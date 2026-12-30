@@ -17,6 +17,35 @@ on that in two ways:
 [docs/setup-decision-tree.html](docs/setup-decision-tree.html) walks through the routing
 decision as a tree, in plain language. Open it in a browser.
 
+## Without this plugin: what Claude Code does by default
+
+| | Claude Code by default | With this plugin |
+|---|---|---|
+| **Main model** | Set by your plan or your own choice, Opus on most plans. It stays on that model for the whole session. | The same. The rules assume an Opus main session. |
+| **Helpers' model** | A subagent with no model of its own inherits the main session's model, so delegated work runs at the main model's price. | Each worker is pinned: Haiku for finding and compressing, Sonnet for specified edits, Opus or Fable only for judgment. |
+| **When to delegate** | Left to Claude's judgment, from the task and each agent's description. There is no cost rule. | First "is a model needed at all?", then three questions that pick the cheapest model that can do the job. |
+| **Built-in helpers** | `Explore` and `Plan` (cannot edit) and `general-purpose` (can edit). | Adds six narrower workers, each with one job and a fixed model and effort. |
+| **Two helpers editing the same file** | Nothing prevents it. Running a helper in its own git worktree is available, but you have to ask for it. | A second concurrent worker that can edit is blocked until file ownership is written down. |
+| **Effort** | Medium by default on current models, the same for every task. | Each worker has its own effort level, and the rules tie effort to how ambiguous the task is. |
+| **Context growth** | Everything the main session reads stays in the conversation and is re-sent on every step, until auto-compaction summarises it. A helper returns only its final report. | The same mechanics. The rules push wide reading to workers and bulk data to files, so the main conversation grows more slowly. |
+| **Caching** | Automatic. Re-sent context is billed at a small fraction of the input price. | Unchanged. The plugin reduces how much is carried, not the price of carrying it. |
+| **Repeated commands** | No notice. | A note once the same command shape has run three times. |
+| **Measuring** | `/usage` and `/context` for the current session. | `ctx-usage` ranks sessions across projects and shows how one session's context grew. |
+
+List prices per million tokens when this was written (30 December 2026). Check the
+[pricing page](https://platform.claude.com/docs/en/about-claude/pricing) for current ones.
+
+| Model | Input | Output | Cache read |
+|---|---|---|---|
+| Haiku 5.5 (prompts up to 100K) | $0.10 | $0.50 | $0.01 |
+| Sonnet 5.6 | $2 | $10 | $0.10 |
+| Opus 5.6 | $4 | $20 | $0.20 |
+| Fable 5.2 | $8 | $40 | $0.20 |
+
+So a job handed to a Sonnet worker costs half of what the same tokens cost on Opus, and
+far less on Haiku. Handing it to an unpinned helper saves nothing on price, because that
+helper runs on Opus too.
+
 ## What you get
 
 | Piece | What it does |
@@ -137,6 +166,8 @@ Everything the plugin writes lives under one directory:
 - The one-writer guard knows this plugin's workers and your project and personal agents.
   It cannot see another plugin's agents, so it lets those through.
 - The hooks are written for macOS and Linux shells.
+- The size of the saving has not been measured. The table above says what changes, not
+  how much you will save. Use `ctx-usage` before and after to see for yourself.
 - The plugin ships no safety hooks. Guarding secrets and pushes is left to your own
   settings.
 
