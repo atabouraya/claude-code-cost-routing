@@ -98,10 +98,30 @@ printf '%s' "$FM" | grep -qiE '^concurrency:[[:space:]]*parallel' && exit 0
 
 # A recorded manifest means the session has assigned file ownership and is allowed to
 # fan out. Must be non-empty: an empty file is not a decision.
-[ -s "$MANIFEST" ] && { [ -n "$TUID" ] && : > "$DIR/$TUID" 2>/dev/null; exit 0; }
+# One line per task: the worker, then the files it owns. A file listed under two
+# different lines is the very collision the manifest is meant to rule out, so such a
+# manifest does not count. The guard cannot see which files a worker goes on to edit;
+# it can only check that the declared ownership does not overlap.
+OVERLAP=""
+if [ -s "$MANIFEST" ]; then
+  OVERLAP=$(awk '!/^[[:space:]]*(#|$)/ { for (i = 2; i <= NF; i++) {
+                   if (($i in owner) && owner[$i] != NR) dup[$i] = 1; else owner[$i] = NR } }
+                 END { for (f in dup) print f }' "$MANIFEST" 2>/dev/null \
+            | sort | head -5 | tr '\n' ' ')
+  OVERLAP=${OVERLAP% }
+  [ -z "$OVERLAP" ] && { [ -n "$TUID" ] && : > "$DIR/$TUID" 2>/dev/null; exit 0; }
+fi
 
 INFLIGHT=$(find "$DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
 case "$INFLIGHT" in ''|*[!0-9]*) exit 0 ;; esac
+
+if [ "$INFLIGHT" -ge 1 ] && [ -n "$OVERLAP" ]; then
+  jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg f "$OVERLAP" \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse",
+      permissionDecision:"deny",
+      permissionDecisionReason:("One writer at a time: the ownership manifest lists the same file under more than one worker (" + $f + "), so it does not settle who edits what, and dispatching " + $a + " alongside a running editor risks a lost edit. Give each file to exactly one line in " + $m + " (merge the tasks, or sequence them), then dispatch again.")}}'
+  exit 0
+fi
 
 if [ "$INFLIGHT" -ge 1 ]; then
   jq -cn --arg a "$TYPE" --arg m "$MANIFEST" \

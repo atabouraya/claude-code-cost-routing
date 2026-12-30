@@ -14,8 +14,36 @@ on that in two ways:
 - **Keep context flat.** Wide reading goes to a worker, bulk data goes to a file, and
   repeated commands become scripts.
 
-[docs/setup-decision-tree.html](docs/setup-decision-tree.html) walks through the routing
-decision as a tree, in plain language. Open it in a browser.
+
+## The decision tree
+
+```mermaid
+flowchart TD
+    A["You send a message"] --> B{"A repeated, mechanical job<br/>a script could do?"}
+    B -- Yes --> B1["Script it<br/>no model needed"]
+    B -- No --> C{"Can a developer tool<br/>answer it exactly?"}
+    C -- Yes --> C1["Run the tool<br/>no model needed"]
+    C -- No --> D{"Only waiting on<br/>a build or deploy?"}
+    D -- Yes --> D1["Run it in the background"]
+    D -- No --> E{"A spec or backlog of<br/>several separate jobs?"}
+    E -- Yes --> E1["orchestrate skill:<br/>task table, then workers"]
+    E -- No --> F{"Can a command prove<br/>the job is done?"}
+    F -- No --> O
+    F -- Yes --> G{"One obvious way,<br/>no design choice?"}
+    G -- No --> O
+    G -- Yes --> H{"Local and easy to undo?"}
+    H -- No --> O
+    H -- Yes --> I{"Only finding or<br/>compressing?"}
+    I -- Yes --> I1["Haiku: scout or digest"]
+    I -- No --> I2["Sonnet: grunt or builder"]
+    O["Opus: the main session,<br/>or architect"] --> P{"Opus already failed, expensive to undo,<br/>or must be held in mind all at once?"}
+    P -- Yes --> P1["Fable: oracle, one question"]
+    P -- No --> P2["Stay on Opus"]
+```
+
+[docs/setup-decision-tree.html](docs/setup-decision-tree.html) is the full version, with
+the meaning of each question, examples and the exact rule behind it. GitHub shows that
+file as source, so download it and open it in a browser.
 
 ## Without this plugin: what Claude Code does by default
 
@@ -165,6 +193,14 @@ Everything the plugin writes lives under one directory:
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
 - The one-writer guard knows this plugin's workers and your project and personal agents.
   It cannot see another plugin's agents, so it lets those through.
+- The one-writer guard checks the ownership you declare, not what workers do. It refuses
+  a manifest that lists one file under two workers, but it cannot see which files a
+  worker goes on to edit. Once a valid manifest exists, the guard stays open for the rest
+  of that session.
+- A block from the one-writer guard is displayed by Claude Code as a "hook error". That
+  is the block working, not a crash; the message after it says what to do.
+- The script nudge ignores very short commands, such as `jq -c '.' file`, so that
+  everyday commands do not trigger it.
 - The hooks are written for macOS and Linux shells.
 - The size of the saving has not been measured. The table above says what changes, not
   how much you will save. Use `ctx-usage` before and after to see for yourself.

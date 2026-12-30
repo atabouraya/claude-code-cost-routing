@@ -92,7 +92,7 @@ EOF
 ```
 
 The plugin's `dispatch-guard` hook denies a second concurrent **writer** dispatch when that file
-is absent — the guard's whole purpose is to catch a fan-out that never thought about
+is absent, or when it lists the same file under two workers — the guard's whole purpose is to catch a fan-out that never thought about
 ownership. Recording the manifest is the declaration that you have. Read-only workers
 are never blocked, so fan `scout` and `digest` out as widely as you like.
 
