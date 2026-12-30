@@ -8,5 +8,5 @@ for i in $(seq 1 60); do
       | PS4='+ $EPOCHREALTIME ' bash -x "$ROOT/hooks/dispatch-guard.sh" > "$D/$t.$i.out" 2> "$D/$t.$i.err" ) &
   done; wait
   n=$(cat "$D/r1.$i.out" "$D/r2.$i.out" | grep -c deny)
-  if [ "$n" -ne 1 ] && [ "$shown" -lt 2 ]; then shown=$((shown+1)); for t in r1 r2; do echo "--- run $i $t"; grep -E 'mkdir|sleep|GOT=|INFLIGHT=|rmdir|wc -l|: *$|finish|exit' "$D/$t.$i.err" | cut -c1-160; done; fi
+  if [ "$n" -ne 1 ] && [ "$shown" -lt 2 ]; then shown=$((shown+1)); for t in r1 r2; do echo "--- run $i $t"; grep -E 'noclobber|sleep|GOT=|INFLIGHT=|rm -f|finish' "$D/$t.$i.err" | cut -c1-160; done; fi
 done; echo "diag done, shown=$shown"
