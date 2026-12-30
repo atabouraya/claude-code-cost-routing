@@ -182,7 +182,7 @@ Everything the plugin writes lives under one directory:
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes.tsv` | One line per shell command Claude runs, except navigation and very short ones: the command word, flag names, and one subcommand from a fixed list for well-known tools. Every other word is replaced by a placeholder, so argument values are not stored. Trimmed at 20,000 lines |
+| `telemetry/shapes.tsv` | One line per shell command Claude runs, except navigation and very short ones: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`; any other command is written as `_`. The command text, its arguments and its flags are not stored. Trimmed at 20,000 lines |
 | `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
@@ -195,6 +195,7 @@ Everything the plugin writes lives under one directory:
 | `COST_ROUTING_DISPATCH_TTL` | Seconds before the slot of a dispatch that never reported back is freed (default 1800) |
 | `COST_ROUTING_WORKER_TTL` | Seconds before the slot of a started worker that never reported stopping is freed (default 14400) |
 | `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
+| `COST_ROUTING_SHAPE_PRINT` | Set to make the hook print how it simplifies a command and store nothing (for debugging) |
 | `COST_ROUTING_SHAPE_AT` | Repeats before the nudge (default 3) |
 | `COST_ROUTING_LEDGER_OFF` | Set to stop writing the session ledger |
 
@@ -202,14 +203,23 @@ Everything the plugin writes lives under one directory:
 
 - `oracle` is pinned to Fable. If your plan has no Fable access, change `model:` in
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
-- The one-writer guard knows this plugin's workers, your project and personal agents,
-  and the built-in general-purpose agent. It cannot see another plugin's agents, so it
-  lets those through.
-- The one-writer guard checks the ownership you declare, not what workers do. It refuses
-  a manifest that lists one file under two workers, but it cannot see which files a
-  worker goes on to edit, and it does not check that the worker being dispatched is one
-  the manifest names. Once a valid manifest exists, the guard stays open for the rest of
-  that session.
+- The one-writer guard reads this plugin's workers, your project and personal agents
+  (found by their `name:` line, in any subfolder), and treats the built-in
+  general-purpose agent as an editor. It cannot see another plugin's agents, so it lets
+  those through, along with any agent it finds no definition for.
+- The guard leans one way when it reads an agent: an agent counts as an editor unless
+  its definition lists its tools and none of them edits, or it gives up both `Edit` and
+  `Write`, or it says `concurrency: parallel`. A definition it cannot read exactly is an
+  editor. The cost of that is an occasional block that a manifest lifts.
+- The manifest is read strictly: one line per worker, then the files or folders it owns
+  as paths relative to the project, separated by spaces. An absolute path, a path with
+  `..`, or a pattern such as `src/*.ts` makes the guard refuse the manifest, and so does
+  one path given to two lines or a folder given to one line with a file inside it given
+  to another. A refused manifest does not unlock the guard.
+- The guard checks the ownership you declare, not what workers do. It cannot see which
+  files a worker goes on to edit, and it does not check that the worker being dispatched
+  is one the manifest names. Once a valid manifest exists, the guard stays open for the
+  rest of that session.
 - The guard forgets a worker when it stops. A worker you later continue with a follow-up
   message is not counted again. A dispatch whose permission prompt you decline keeps its
   slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`). A background worker that is
@@ -219,12 +229,13 @@ Everything the plugin writes lives under one directory:
   `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
-- The script note works on coarse shapes. Because argument values are not stored, two
-  runs of a program with the same flags and different arguments count as the same shape.
-  It looks at the first line of a command only, and ignores very short commands such as
-  `jq -c '.' file`.
-- The command log keeps the command word of each command and the name in `NAME=value`
-  as typed. A secret used as a command name or as a variable name would be stored.
+- The script note groups commands coarsely: by command names, flag names and the
+  number of arguments, not by argument values. It reads the first line of a command
+  only, ignores very short commands such as `jq -c '.' file`, and can group two
+  unusual commands together or apart when their shell syntax is beyond its scanner.
+- The command log stores a fingerprint, which is twelve hex digits of a hash of the
+  simplified command. It cannot be read back, but someone who can read the log and can
+  guess a whole command could check the guess against it.
 - The hooks are written for macOS and Linux shells.
 - The size of the saving has not been measured. The table above says what changes, not
   how much you will save. Use `ctx-usage` before and after to see for yourself.

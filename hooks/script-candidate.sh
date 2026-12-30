@@ -5,12 +5,18 @@
 # machine, and adds a note once when it crosses the threshold. Implements the
 # script-first rule: if you have done it twice, script it.
 #
-# A shape keeps the command word, the names of flags, and one subcommand from a fixed
-# list for well-known tools. The values of arguments are never written: an argument can
-# be a password, and a rule that tries to tell values apart will miss one. The scanner
-# below says exactly what is kept.
+# Two things are derived from a command, and the command itself is never stored:
+#   - a FINGERPRINT: twelve hex digits of a hash of the simplified command (command
+#     words, flag names, placeholders). It is what repeats are counted by.
+#   - a LABEL, the only text written to disk: the command words and subcommands that
+#     appear in hooks/shape-words.txt, with "_" for every other command word. A word
+#     that is not in that file cannot be written, whatever the command looked like and
+#     whatever the scanner below made of it. That check sits at the one place the label
+#     is built (lab_emit), so a mistake in the scanner can change how commands are
+#     grouped but not what is stored.
 #
-# Costs nothing in context until it fires, and fires at most twice per shape.
+# Costs nothing in context until it fires, and normally fires twice per shape (again
+# only if the log was trimmed in between).
 #
 # Tune with: COST_ROUTING_SHAPE_AT, COST_ROUTING_SHAPE_AGAIN, COST_ROUTING_SHAPE_LOG, COST_ROUTING_SHAPE_OFF
 set -uo pipefail
@@ -49,7 +55,9 @@ esac
 #   - one subcommand, for well-known tools, if it is in the fixed list below
 #   - --long-flag names, and the first letter of a -short flag
 # Every other word becomes the placeholder A.
-SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
+WORDS="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/shape-words.txt"
+# The whole command is capped, not each line; what is past the cap is not read.
+PAIR=$(printf '%s' "$CMD" | head -c 4000 | awk -v words="$WORDS" '
   function flush() {
     if (!has) return
     if (skipnext) skipnext = 0
@@ -92,11 +100,22 @@ SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
   }
   function emit(x) { if (x == "A" && last == "A") return
                      out = out (out == "" ? "" : " ") x; last = x }
+  # The only way text reaches the label. Anything not in the word file becomes "_".
+  function lab_emit(x) {
+    if (!(x in progs) && !(x in subs) && x !~ /^[;|&]+$/) x = "_"
+    if (x == "_" && lablast == "_") return
+    if (length(lab) > 160) return
+    lab = lab (lab == "" ? "" : " ") x; lablast = x
+  }
   BEGIN {
+    while ((getline line < words) > 0) {
+      m = split(line, a, /[ \t]+/)
+      if (a[1] == "p") for (i = 2; i <= m; i++) progs[a[i]] = 1
+      if (a[1] == "s") for (i = 2; i <= m; i++) subs[a[i]] = 1
+    }
+    close(words)
     m = split("git gh npm npx yarn pnpm docker kubectl cargo go brew pip pip3 make terraform aws gcloud az claude bundle pod adb flutter dart swift mvn dotnet helm apt apt-get systemctl gradle gradlew", a, " ")
     for (i = 1; i <= m; i++) has_sub[a[i]] = 1
-    m = split("add apply attach branch build bump checkout cherry-pick clean clone commit compose config create delete deploy describe diff exec fetch fmt get init inspect install lint list log login logout logs ls merge mod plan plugin pr pull push rebase release remove repo reset restart restore rm rollout run search show start stash status stop switch tag test uninstall update upgrade validate version view vet workflow api issue images ps", a, " ")
-    for (i = 1; i <= m; i++) vocab[a[i]] = 1
   }
   { s = s (NR > 1 ? "\n" : "") $0 }
   END {
@@ -131,12 +150,12 @@ SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
     pos = 0; prog = ""
     for (k = 1; k <= nt; k++) {
       x = tw[k]
-      if (tk[k] == "o") { if (x != "") emit(x); pos = 0; prog = ""; continue }
+      if (tk[k] == "o") { if (x != "") { emit(x); lab_emit(x) }; pos = 0; prog = ""; continue }
       if (pos == 0 && x ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
         sub(/=.*/, "", x); emit(length(x) <= 30 ? x "=A" : "A"); continue
       }
       if (!tp[k]) {               # part of the word was quoted or substituted
-        if (pos == 0) { pos = 1; emit("A"); continue }
+        if (pos == 0) { pos = 1; emit("A"); lab_emit("_"); continue }
         if (x ~ /^--[A-Za-z][A-Za-z0-9-]*=/ && length(x) <= 42) { sub(/=.*/, "=A", x); emit(x) }
         else if (x ~ /^-[A-Za-z]/) emit(substr(x, 1, 2) "A")
         else emit("A")
@@ -146,6 +165,7 @@ SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
       if (pos == 1) {
         sub(/^.*\//, "", x)
         if (x ~ /^[A-Za-z0-9_.+-]+$/ && length(x) <= 30) { prog = x; emit(x) } else emit("A")
+        lab_emit(x)
         continue
       }
       if (x == "--") emit(x)
@@ -154,11 +174,17 @@ SHAPE=$(printf '%s\n' "$CMD" | cut -c1-4000 | awk '
       else if (x ~ /^-[0-9]+$/) emit("-N")
       else if (x ~ /^-[A-Za-z]$/) emit(x)
       else if (x ~ /^-[A-Za-z]/) emit(substr(x, 1, 2) "A")
-      else if (pos == 2 && (prog in has_sub) && (x in vocab)) emit(x)
+      else if (pos == 2 && (prog in has_sub) && (x in subs)) { emit(x); lab_emit(x) }
       else emit("A")
     }
     print out
+    print lab
   }')
+SHAPE=$(printf '%s\n' "$PAIR" | sed -n '1p')
+LABEL=$(printf '%s\n' "$PAIR" | sed -n '2p')
+[ -n "$LABEL" ] || LABEL=_
+# For tests and for looking at how a command is simplified. Nothing is stored.
+if [ -n "${COST_ROUTING_SHAPE_PRINT:-}" ]; then printf '%s\n' "$SHAPE"; exit 0; fi
 
 [ -z "$SHAPE" ] && exit 0
 
@@ -174,7 +200,7 @@ HASH=$(printf '%s' "$SHAPE" | shasum -a 256 2>/dev/null | cut -c1-12)
 [ -z "$HASH" ] && exit 0
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0
-printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$HASH" "$SHAPE" >> "$LOG" 2>/dev/null || exit 0
+printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$HASH" "$LABEL" >> "$LOG" 2>/dev/null || exit 0
 chmod 600 "$LOG" 2>/dev/null
 
 N=$(cut -f2 "$LOG" 2>/dev/null | grep -cx -- "$HASH" 2>/dev/null) || N=0
@@ -186,10 +212,10 @@ if [ "$LINES" -gt "$MAXLINES" ] 2>/dev/null; then
 fi
 
 if [ "$N" -eq "$AT" ] || [ "$N" -eq "$AGAIN" ]; then
-  jq -cn --arg s "$SHAPE" --arg n "$N" \
+  jq -cn --arg s "$LABEL" --arg h "$HASH" --arg n "$N" \
     '{hookSpecificOutput:{hookEventName:"PostToolUse",
-      additionalContext:("SCRIPT CANDIDATE — this command shape has now run " + $n
-        + " times on this machine: " + $s
+      additionalContext:("SCRIPT CANDIDATE — the command you just ran has the same shape as " + $n
+        + " runs on this machine (" + $s + ", fingerprint " + $h + ")"
         + " — if it is deterministic and you are only plumbing (fetch, transform, filter, render), move it into the project .claude/scripts/, and have it write a file and print a path rather than a body. If the judgement differs every run, ignore this: it fires at most twice per shape.")}}'
 fi
 

@@ -1,0 +1,21 @@
+# The only words the command log may contain. One per line: "p" for a command name,
+# "s" for a subcommand of a well-known tool. Anything else is written as "_".
+p git gh npm npx yarn pnpm node deno bun python python3 pip pip3 uv poetry pytest ruff mypy black
+p ruby gem bundle rake rails go cargo rustc rustup java javac mvn gradle gradlew kotlin kotlinc
+p swift swiftc xcodebuild xcrun pod fastlane adb flutter dart docker docker-compose kubectl helm
+p terraform ansible aws gcloud az make cmake ninja gcc g++ clang bash sh zsh env sudo xargs time
+p timeout nohup watch curl wget ssh scp rsync grep egrep rg ag find fd sed awk jq yq cut sort uniq
+p head tail tr tee cat less wc diff patch tar zip unzip gzip gunzip chmod chown mkdir rmdir rm cp
+p mv ln touch stat du df ps kill pkill pgrep top lsof open sleep test true false echo printf read
+p export source set unset cd ls pwd which command type date whoami basename dirname realpath
+p mktemp shasum sha256sum md5 md5sum base64 openssl sqlite3 psql mysql redis-cli mongosh php
+p composer dotnet nuget brew apt apt-get yum dnf systemctl launchctl journalctl claude tsc eslint
+p prettier jest vitest mocha playwright cypress webpack vite rollup esbuild turbo nx lerna next
+p ktlint detekt swiftlint swiftformat bazel sbt perl lua tmux screen nc ping dig nslookup file
+p strings xxd hexdump od nl paste column comm join seq yes if then else elif fi for while until do
+p done case esac function ctx-usage
+s add apply attach branch build bump checkout cherry-pick clean clone commit compose config create
+s delete deploy describe diff exec fetch fmt get init inspect install lint list log login logout
+s logs ls merge mod plan plugin pr pull push rebase release remove repo reset restart restore rm
+s rollout run search show start stash status stop switch tag test uninstall update upgrade
+s validate version view vet workflow api issue images ps
