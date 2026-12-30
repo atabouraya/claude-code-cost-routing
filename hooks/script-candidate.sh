@@ -1,17 +1,21 @@
 #!/bin/bash
 # PostToolUse — repetition detector.
 #
-# Normalises each Bash command into a "shape" (quoted values, variables, paths and
-# numbers stripped), counts how often that shape has run on this machine, and nudges
-# once when it crosses the threshold. Implements the script-first rule: if you have done it
-# twice, script it. The twice-rule previously depended on someone noticing.
+# Reduces each Bash command to a "shape", counts how often that shape has run on this
+# machine, and adds a note once when it crosses the threshold. Implements the
+# script-first rule: if you have done it twice, script it.
+#
+# What a shape keeps, and nothing else: the program name, one subcommand for a short
+# list of well-known tools, and the NAMES of flags. Every other argument, quoted or
+# not, becomes a placeholder. Only the first line of a command is looked at, and
+# anything after a here-document marker is dropped. This is deliberately coarse: an
+# argument can be a password, and a rule that tries to tell values apart will miss one.
 #
 # Costs nothing in context until it fires, and fires at most twice per shape.
-# Stores shapes, never commands: the normalisation that makes a shape is also what
-# removes anything that could carry a credential.
 #
 # Tune with: COST_ROUTING_SHAPE_AT, COST_ROUTING_SHAPE_AGAIN, COST_ROUTING_SHAPE_LOG, COST_ROUTING_SHAPE_OFF
 set -uo pipefail
+umask 077
 
 [ -n "${COST_ROUTING_SHAPE_OFF:-}" ] && exit 0
 
@@ -32,28 +36,51 @@ case "$CMD" in
   *.claude/scripts/*|*ctx-usage*) exit 0 ;;
 esac
 
-# Normalise to a shape. Order matters: quoted strings go first, so a credential that
-# was passed as a literal is gone before any later rule can preserve part of it.
-# Word boundaries are written as (^|[^A-Za-z0-9_]) rather than \b, which BSD sed does
-# not support — with \b the number and hex rules silently matched nothing on macOS.
-# Each is applied twice because the trailing boundary is consumed, which would
-# otherwise skip the second of two adjacent matches.
-SHAPE=$(printf '%s' "$CMD" \
-  | tr '\n' ';' \
+# 1. First logical line only (lines ending in a backslash are joined).
+# 2. Drop everything from a here-document marker on.
+# 3. Quoted strings become Q, redirections are removed, separators get spaces.
+# 4. Tokens are then rebuilt one by one, keeping only what the header lists.
+SHAPE=$(printf '%s\n' "$CMD" \
+  | awk '{ buf = (buf == "" ? $0 : buf " " $0)
+           if (buf ~ /\\$/) { sub(/\\$/, "", buf); next }
+           print buf; done = 1; exit }
+         END { if (!done && buf != "") print buf }' \
   | sed -E \
-      -e "s/'[^']*'/Q/g" \
-      -e 's/"[^"]*"/Q/g' \
-      -e 's/\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/V/g' \
-      -e 's/([A-Za-z_][A-Za-z0-9_]*)=[^ ;|&)]+/\1=Q/g' \
-      -e 's#^\./([A-Za-z0-9_.-]+)#@EXE@\1#' \
-      -e 's#(^| )[^ ;|&]*/[^ ;|&]*#\1P#g' \
-      -e 's#@EXE@#./#' \
-      -e 's/(^|[^A-Za-z0-9_])[0-9a-fA-F]{12,}([^A-Za-z0-9_]|$)/\1T\2/g' \
-      -e 's/(^|[^A-Za-z0-9_])[0-9a-fA-F]{12,}([^A-Za-z0-9_]|$)/\1T\2/g' \
-      -e 's/(^|[^A-Za-z0-9_])[0-9]+([^A-Za-z0-9_]|$)/\1N\2/g' \
-      -e 's/(^|[^A-Za-z0-9_])[0-9]+([^A-Za-z0-9_]|$)/\1N\2/g' \
-      -e 's/[[:space:]]+/ /g' \
-      -e 's/^ +//' -e 's/ +$//')
+      -e 's/<<.*$//' \
+      -e "s/'[^']*'/ Q /g" \
+      -e 's/"[^"]*"/ Q /g' \
+      -e 's/[0-9]*[<>]+&?[^ ;|&]*/ /g' \
+      -e 's/[|;&]+/ & /g' \
+  | awk '
+      function emit(w) { if (w == "A" && last == "A") return
+                         out = out (out == "" ? "" : " ") w; last = w }
+      BEGIN { n = split("git gh npm npx yarn pnpm docker kubectl cargo go brew pip pip3 make terraform aws gcloud az claude bundle pod adb flutter dart swift mvn dotnet helm apt apt-get systemctl gradle gradlew", s, " ")
+              for (i = 1; i <= n; i++) has_sub[s[i]] = 1 }
+      { n = split($0, t, /[[:space:]]+/); pos = 0; prog = ""
+        for (i = 1; i <= n; i++) {
+          w = t[i]; if (w == "") continue
+          if (w ~ /^[|;&]+$/) { emit(w); pos = 0; prog = ""; continue }
+          if (w == "Q") { emit(w); continue }
+          if (w ~ /^-/) {
+            if (w ~ /^--[A-Za-z][A-Za-z0-9-]*=/) sub(/=.*/, "=A", w)
+            else if (w ~ /^--[A-Za-z][A-Za-z0-9-]*$/) w = w
+            else if (w ~ /^-[0-9]+$/) w = "-N"
+            else if (w ~ /^-[A-Za-z][A-Za-z]?[A-Za-z]?[A-Za-z]?$/) w = w
+            else if (w ~ /^-[A-Za-z]/) w = substr(w, 1, 2) "A"
+            else w = "A"
+            emit(w); continue
+          }
+          if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { sub(/=.*/, "=A", w); emit(w); continue }
+          pos++
+          if (pos == 1) {
+            sub(/^.*\//, "", w)
+            if (w ~ /^[A-Za-z0-9_.+-]+$/ && length(w) <= 30) { prog = w; emit(w) } else emit("A")
+            continue
+          }
+          if (pos == 2 && (prog in has_sub) && w ~ /^[a-z][a-z-]+$/ && length(w) <= 20) { emit(w); continue }
+          emit("A")
+        }
+        print out }')
 
 [ -z "$SHAPE" ] && exit 0
 
@@ -70,6 +97,7 @@ HASH=$(printf '%s' "$SHAPE" | shasum -a 256 2>/dev/null | cut -c1-12)
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0
 printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$HASH" "$SHAPE" >> "$LOG" 2>/dev/null || exit 0
+chmod 600 "$LOG" 2>/dev/null
 
 N=$(cut -f2 "$LOG" 2>/dev/null | grep -cx -- "$HASH" 2>/dev/null) || N=0
 

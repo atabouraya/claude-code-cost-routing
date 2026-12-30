@@ -14,7 +14,7 @@ Three things make it pay, and they are not the same thing:
 1. **A worker is a context firewall.** Its tool output never enters this context, and
    this context is re-sent on every later request. Absolute tokens may go *up*; the
    parent's curve stays flat. Keep those two effects separate when judging a dispatch.
-2. **Tier matches the task, not its importance.** Cache reads are 97% of the bill, and
+2. **Tier matches the task, not its importance.** Re-read context is by far the largest share of tokens, and
    on that axis Opus : Sonnet : Haiku is **1 : 0.5 : 0.05**. Opus→Sonnet halves a task;
    Opus→Haiku is 20×. There is little point agonising over Opus vs Sonnet and a great
    deal of point in noticing that a task is pure retrieval.
@@ -70,7 +70,7 @@ escalation tier, never a step down, and metered under its own weekly cap.
 **Effort tracks ambiguity, not importance.** low for mechanical, medium for spec'd,
 high for debugging and design. `xhigh`/`max` by explicit request only. Low effort on an
 ambiguous task costs *more*: a bad plan buys ten more tool calls, each re-sending the
-whole context, and thinking is 0.14% of the bill.
+whole context, and thinking is a tiny share of the tokens.
 
 ### 4. Assign file ownership
 **No two tasks that may run in parallel touch the same file.** Not "should not" —
@@ -85,11 +85,14 @@ Write the ownership down before dispatching:
 ```bash
 D="${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}/state/dispatch"
 mkdir -p "$D"
-cat > "$D/$CLAUDE_SESSION_ID.manifest" <<'EOF'
+cat > "$D/${CLAUDE_SESSION_ID}.manifest" <<'EOF'
 builder   src/api/orders.ts src/api/orders.test.ts
 grunt     src/db/schema.sql
 EOF
 ```
+
+If the guard still denies the dispatch, its message gives the exact manifest path for this
+session: write the same lines there.
 
 The plugin's `dispatch-guard` hook denies a second concurrent **writer** dispatch when that file
 is absent, or when it lists the same file under two workers — the guard's whole purpose is to catch a fan-out that never thought about

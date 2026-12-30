@@ -85,7 +85,7 @@ helper runs on Opus too.
 | `architect` (Opus) | One hard judgment call. Read-only. |
 | `oracle` (Fable) | One question that Opus failed on, is expensive to undo, or must be held in mind all at once. Read-only. |
 | `orchestrate` skill | Turns a spec or backlog into a task table with file ownership, then dispatches. |
-| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. |
+| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. Covers this plugin's workers, your own agents and the built-in general-purpose agent. |
 | `script-candidate` hook | Points out a command shape once it has repeated three times. Advice only. |
 | `session-ledger` hook | Appends one line per session: final context size and transcript size. |
 | `ctx-usage` | Shows where sessions' tokens went, from local transcripts. |
@@ -106,13 +106,22 @@ The hooks and `ctx-usage` need `bash` and `jq`.
 
 Do these once by hand.
 
-**1. The rules.** A plugin's instruction file is not loaded automatically. Copy
-[rules/cost-routing.md](rules/cost-routing.md) somewhere stable and import it from your
-own `~/.claude/CLAUDE.md` (all projects) or a project's `CLAUDE.md` (that project only):
+**1. The rules.** A plugin's instruction file is not loaded automatically. Download
+[rules/cost-routing.md](rules/cost-routing.md) to a stable place:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/atabouraya/claude-code-cost-routing/main/rules/cost-routing.md -o ~/.claude/cost-routing-rules.md
+```
+
+Then add this line to your own `~/.claude/CLAUDE.md` (all projects) or to a project's
+`CLAUDE.md` (that project only):
 
 ```
-@~/.claude/rules/cost-routing.md
+@~/.claude/cost-routing-rules.md
 ```
+
+Keep the file out of `~/.claude/rules/`: files there are loaded for every project
+without an import, so the rules would load twice.
 
 **2. Model defaults.** The routing assumes an Opus main session and Sonnet as the default
 for unpinned subagents. In `settings.json`:
@@ -147,22 +156,23 @@ change behaviour by changing the text.
 
 ## Measuring
 
-`ctx-usage` reads the transcripts Claude Code keeps on disk. It reports tokens, not money.
+`ctx-usage` reads the transcripts Claude Code keeps on disk. It counts each response
+once, includes the tokens spent by a session's workers, and reports tokens, not money.
+
+It is on the path inside Claude's own shell, not in your terminal. Ask Claude to run it
+("run ctx-usage"), or call it by its full path:
 
 ```bash
-ctx-usage
+~/.claude/plugins/cache/claude-code-cost-routing/cost-routing/*/bin/ctx-usage
 ```
 
-```bash
-ctx-usage --file <transcript.jsonl>
-```
-
-```bash
-ctx-usage --shapes
-```
-
-The first ranks sessions by total tokens, the second shows how one session's context
-grew, and the third lists the command shapes that repeat most.
+| Command | Shows |
+|---|---|
+| `ctx-usage` | The 15 sessions with the most tokens, across all projects |
+| `ctx-usage <part of a project name>` | The sessions of matching projects |
+| `ctx-usage --file <transcript.jsonl>` | One session, its workers, and how its context grew |
+| `ctx-usage --ledger` | Recent lines of the session ledger |
+| `ctx-usage --shapes` | The command shapes that repeat most |
 
 ## Where data goes
 
@@ -172,8 +182,8 @@ Everything the plugin writes lives under one directory:
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes.tsv` | Command shapes, with values and paths stripped |
-| `telemetry/budget.jsonl` | One line per finished session |
+| `telemetry/shapes.tsv` | One line per shell command Claude runs: the program, a subcommand for well-known tools, and flag names. Arguments are never stored. Trimmed at 20,000 lines |
+| `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
 ## Settings
@@ -197,10 +207,15 @@ Everything the plugin writes lives under one directory:
   a manifest that lists one file under two workers, but it cannot see which files a
   worker goes on to edit. Once a valid manifest exists, the guard stays open for the rest
   of that session.
+- The guard forgets a worker when it stops. A worker you later continue with a follow-up
+  message is not counted again. A dispatch whose permission prompt you decline keeps its
+  slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`).
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
-- The script nudge ignores very short commands, such as `jq -c '.' file`, so that
-  everyday commands do not trigger it.
+- The script note works on coarse shapes. Because arguments are never stored, two runs
+  of a program with the same flags and different arguments count as the same shape. It
+  looks at the first line of a command only, and ignores very short commands such as
+  `jq -c '.' file`.
 - The hooks are written for macOS and Linux shells.
 - The size of the saving has not been measured. The table above says what changes, not
   how much you will save. Use `ctx-usage` before and after to see for yourself.
