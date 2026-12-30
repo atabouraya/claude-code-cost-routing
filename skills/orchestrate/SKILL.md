@@ -94,8 +94,13 @@ EOF
 If the guard still denies the dispatch, its message gives the exact manifest path for this
 session: write the same lines there.
 
+Write it exactly this way, because the guard refuses a manifest it cannot read exactly:
+one line per worker, then the files or folders it owns, separated by spaces, as paths
+relative to the project. No absolute paths, no `..`, no patterns such as `src/*.ts`. A
+folder owns everything inside it.
+
 The plugin's `dispatch-guard` hook denies a second concurrent **writer** dispatch when that file
-is absent, or when it lists the same file under two workers — the guard's whole purpose is to catch a fan-out that never thought about
+is absent or refused, or when it gives the same file or folder to two workers — the guard's whole purpose is to catch a fan-out that never thought about
 ownership. Recording the manifest is the declaration that you have. Read-only workers
 are never blocked, so fan `scout` and `digest` out as widely as you like.
 

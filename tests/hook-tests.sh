@@ -56,8 +56,11 @@ o=$(dg PreToolUse xp builder y1); o=$(dg PreToolUse xp grunt y2)
 # Fail OPEN on everything it cannot read.
 o=$(dg PreToolUse x5 builder f1); o=$(dg PreToolUse x5 no-such-agent f2)
 [ -z "$o" ] && { echo "  ok   unknown agent fails open"; pass=$((pass+1)); } || { echo "  FAIL blocked an unknown agent: $o"; fail=$((fail+1)); }
-o=$(dg PreToolUse x6 builder g1); o=$(dg PreToolUse x6 "../../etc/passwd" g2)
-[ -z "$o" ] && { echo "  ok   a path-shaped agent name fails open"; pass=$((pass+1)); } || { echo "  FAIL path traversal not failed open: $o"; fail=$((fail+1)); }
+# A name is matched literally. One that is a path or a pattern matches no agent.
+o=$(dg PreToolUse x6 "[a-z]+" g1); o=$(dg PreToolUse x6 "[a-z]+" g2)
+[ -z "$o" ] && { echo "  ok   a pattern-shaped agent name matches no agent"; pass=$((pass+1)); } || { echo "  FAIL pattern-shaped name matched an agent: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse x6b "../agents/builder" g1); o=$(dg PreToolUse x6b "../agents/builder" g2)
+[ -z "$o" ] && { echo "  ok   a path-shaped agent name matches no agent"; pass=$((pass+1)); } || { echo "  FAIL path-shaped name matched an agent: $o"; fail=$((fail+1)); }
 o=$(printf '{"hook_event_name":"PreToolUse","session_id":"x7"}' | "$H/dispatch-guard.sh")
 [ -z "$o" ] && { echo "  ok   a payload with no agent fails open"; pass=$((pass+1)); } || { echo "  FAIL spoke on an empty payload: $o"; fail=$((fail+1)); }
 o=$(dg PreToolUse x8 builder h1); o=$(COST_ROUTING_DISPATCH_OFF=1 dg PreToolUse x8 grunt h2)
@@ -139,8 +142,10 @@ mkdir -p "$COST_ROUTING_DATA/state/dispatch/keep" && : > "$COST_ROUTING_DATA/sta
 o=$(dg PreToolUse '../../escape' builder e1); o=$(dg PreToolUse '' builder e2)
 [ -z "$o" ] && [ ! -e "$COST_ROUTING_DATA/escape" ] && [ ! -e "$COST_ROUTING_DATA/state/escape" ] && { echo "  ok   an unsafe session id is ignored"; pass=$((pass+1)); } || { echo "  FAIL unsafe session id was used"; fail=$((fail+1)); }
 printf '{"session_id":"","cwd":"/tmp"}' | "$H/session-ledger.sh"
-printf '{"session_id":"../keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
-[ -f "$COST_ROUTING_DATA/state/dispatch/keep/m" ] && { echo "  ok   session end with a bad id removes nothing"; pass=$((pass+1)); } || { echo "  FAIL session end removed another session's state"; fail=$((fail+1)); }
+mkdir -p "$COST_ROUTING_DATA/state/victim" && : > "$COST_ROUTING_DATA/state/victim/m"
+printf '{"session_id":"../victim","cwd":"/tmp"}' | "$H/session-ledger.sh"
+printf '{"session_id":"keep/../keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
+[ -f "$COST_ROUTING_DATA/state/victim/m" ] && [ -f "$COST_ROUTING_DATA/state/dispatch/keep/m" ] && { echo "  ok   session end with a bad id removes nothing"; pass=$((pass+1)); } || { echo "  FAIL session end removed another session's state"; fail=$((fail+1)); }
 : > "$COST_ROUTING_DATA/state/dispatch/keep.manifest"
 printf '{"session_id":"keep","cwd":"/tmp"}' | "$H/session-ledger.sh"
 [ ! -e "$COST_ROUTING_DATA/state/dispatch/keep" ] && [ ! -e "$COST_ROUTING_DATA/state/dispatch/keep.manifest" ] && { echo "  ok   session end clears its own guard state"; pass=$((pass+1)); } || { echo "  FAIL own guard state left behind"; fail=$((fail+1)); }
@@ -212,6 +217,127 @@ mf y13 'builder\ngrunt\n' | grep -q '"deny"' && gok "a manifest that names no fi
 mf y14 'builder ./src/a.ts\ngrunt src/a.ts\n' | grep -q 'src/a.ts' && gok "./file and file are the same file" || gbad "./ prefix hid an overlap"
 [ -z "$(mf y15 'builder src/a.ts\ngrunt src/b.ts\n')" ] && gok "a disjoint manifest still unlocks" || gbad "disjoint manifest blocked"
 
+# --- third review round: strict reading, safe-side defaults -----------------------------
+AD=$(mktemp -d); mkdir -p "$AD/team/sub"
+def() { printf -- "$2" > "$AD/$1"; }
+def renamed-file.md '---\nname: realname\ntools: Read, Edit\n---\n'
+def team/sub/deep.md '---\nname: deepone\ntools: Read, Write\n---\n'
+def crlf.md '---\r\nname: crlf\r\ntools: Read, Edit\r\n---\r\n'
+def trail.md '--- \nname: trail\ntools: Read, Edit\n--- \n'
+def commented.md '---\nname: commented\ntools:\n  - Read\n  # the next one edits\n\n  - Edit\n---\n'
+def flow.md '---\nname: flow\ntools: [Read,\n  Edit]\n---\n'
+def flow1.md '---\nname: flow1\ntools: [Read, Grep]\n---\n'
+def never.md '---\nname: never\ntools: Read, Edit\nconcurrency: parallel-never\n---\n'
+def par.md '---\nname: par\ntools: Read, Write\nconcurrency: "parallel"  # output only\n---\n'
+def flat.md '---\nname: flat\ntools:\n- Read\n- Grep\n---\n'
+def flatdis.md '---\nname: flatdis\ndisallowedTools:\n- Edit\n- Write\n---\n'
+def note.md '---\nname: note\ntools: Read, Grep # no Edit here\n---\n'
+def mcp.md '---\nname: mcp\ntools: Read, mcp__jira__*\n---\n'
+def minus.md '---\nname: minus\ntools: Read, Edit, Write\ndisallowedTools: Edit, Write\n---\n'
+def star.md '---\nname: star\ntools: "*"\n---\n'
+def nb.md '---\nname: nb\ntools: Read, NotebookEdit\n---\n'
+def multi.md '---\nname: multi\ntools: Read, MultiEdit\n---\n'
+def lower.md '---\nname: lower\nTools: read, edit\n---\n'
+def open.md '---\nname: open\ntools: Read\n'
+def nofm.md 'name: nofm\ntools: Read\n'
+def odd.md '---\nname: odd\ntools:\n  Read\n  Grep\n---\n'
+def byfile.md '---\ndescription: no name line\ntools: Read, Edit\n---\n'
+def crlfread.md '---\r\nname: crlfread\r\ntools: Read, Grep\r\n---\r\n'
+def trailread.md '--- \nname: trailread\ntools: Read\n---\t\n'
+def nofm2.md 'name: nofm2\ntools: Read\n---\n'
+def commentread.md '---\nname: commentread\ntools:\n  - Read\n  # only reading\n\n  - Grep\n---\n'
+def odd2.md '---\nname: odd2\ntools:\n  - Read\n  Edit\n---\n'
+def pat.md '---\nname: pat\ntools: Read, Bash(git log *), Grep\n---\n'
+is_editor() { two "$1" "$2" | grep -q '"deny"' && gok "editor: $3" || gbad "read as read-only: $3"; }
+is_reader() { [ -z "$(two "$1" "$2")" ] && gok "read-only: $3" || gbad "blocked as an editor: $3"; }
+is_editor z1 realname "found by its name line, not its file name"
+is_editor z2 deepone "found in a subfolder"
+is_editor z3 crlf "a definition with Windows line endings"
+is_editor z4 trail "a --- line with a trailing space"
+is_editor z5 commented "a comment and a blank line inside the tools list"
+is_editor z6 flow "a [..] list that continues on the next line"
+is_reader z7 flow1 "a [..] list without editing tools"
+is_editor z8 never "concurrency: parallel-never is not parallel"
+is_reader z9 par "concurrency: \"parallel\" with a comment"
+is_reader z10 flat "an unindented list without editing tools"
+is_reader z11 flatdis "Edit and Write given up in an unindented list"
+is_reader z12 note "a comment after the tools that mentions Edit"
+is_reader z13 mcp "a tool name that merely contains *"
+is_reader z14 minus "editing tools listed, then given up"
+is_editor z15 star "tools: \"*\""
+is_editor z16 nb "NotebookEdit"
+is_editor z17 multi "MultiEdit"
+is_editor z18 lower "keys and tool names in another case"
+is_editor z19 open "frontmatter that never closes"
+is_editor z20 nofm "a file with no frontmatter"
+is_editor z21 odd "a tools block that is not a list"
+is_reader z22 pat "a tool with a pattern in parentheses"
+is_editor z23 byfile "found by its file name when it has no name line"
+is_reader z24 crlfread "a read-only definition with Windows line endings"
+is_reader z25 trailread "a read-only definition with spaces after ---"
+is_editor z26 nofm2 "a --- that closes frontmatter which never opened"
+is_reader z27 commentread "a comment and a blank line inside a read-only list"
+is_editor z28 odd2 "a line under tools that is not a list item"
+rm -rf "$AD"
+
+# Manifests are read strictly, and one that cannot be read exactly does not unlock.
+m_denies() { mf "$1" "$2" | grep -q '"deny"' && gok "manifest refused: $3" || gbad "manifest accepted: $3"; }
+m_opens() { [ -z "$(mf "$1" "$2")" ] && gok "manifest accepted: $3" || gbad "manifest refused: $3"; }
+m_denies z30 'builder src/a.ts, src/b.ts\ngrunt src/a.ts\n' "the same file after a comma"
+m_denies z31 'builder src//a.ts\ngrunt src/a.ts\n' "the same file with a doubled slash"
+m_denies z32 'builder src/./a.ts\ngrunt src/a.ts\n' "the same file through ./"
+m_denies z33 'builder src/\ngrunt src/a.ts\n' "a folder and a file inside it"
+m_denies z34 'builder src\ngrunt src/deep/a.ts\n' "a folder and a file deep inside it"
+m_denies z35 'builder src/a.ts\r\ngrunt src/a.ts\n' "the same file, one line with a Windows line ending"
+m_denies z36 'builder /abs/src/a.ts\ngrunt src/b.ts\n' "an absolute path"
+m_denies z37 'builder src/../a.ts\ngrunt src/b.ts\n' "a path with .."
+m_denies z38 'builder src/*.ts\ngrunt lib/b.ts\n' "a pattern"
+m_denies z39 'builder .\ngrunt lib/b.ts\n' "the whole project"
+m_opens z40 'builder src/a.ts, src/b.ts\ngrunt src/c.ts lib/\n# note\n' "disjoint files with commas and a comment"
+m_opens z41 'builder src/ab.ts\ngrunt src/a.ts src/abc\n' "names that only share a prefix"
+m_opens z41b 'builder src/a\ngrunt src/ab.ts\n' "a folder and a file that only starts with its name"
+m_opens z42 'builder src/a.ts src/a.ts\ngrunt lib\n' "a file repeated on its own line"
+mf z43 'builder src/a.ts\ngrunt src/a.ts\n' | grep -q 'src/a.ts' && gok "the refusal names the file" || gbad "refusal does not name the file"
+mf z44 'builder /abs/a.ts\n' | grep -q 'relative to the project' && gok "the refusal says how to write paths" || gbad "refusal does not explain the format"
+
+# Event order and repeats.
+printf '{"hook_event_name":"SubagentStop","session_id":"z50","agent_id":"early1"}' | "$H/dispatch-guard.sh"
+o=$(dg PreToolUse z50 builder e1)
+o=$(dg PostToolUse z50 builder e1 ',"tool_response":{"status":"async_launched","agentId":"early1"}'); o=$(dg PreToolUse z50 grunt e2)
+[ -z "$o" ] && gok "a stop that arrives before the launch report still frees the slot" || gbad "early stop left the slot taken: $o"
+printf '{"hook_event_name":"SubagentStop","session_id":"z52","agent_id":"stranger"}' | "$H/dispatch-guard.sh"
+o=$(dg PreToolUse z52 builder s1)
+[ -z "$o" ] && gok "a stop for a worker the guard never saw blocks nothing" || gbad "unknown stop blocked a dispatch: $o"
+o=$(dg PreToolUse z51 builder d1); o=$(dg PreToolUse z51 builder d1)
+[ -z "$o" ] && gok "a repeated event for the same dispatch does not block itself" || gbad "duplicate event denied itself: $o"
+o=$(dg PreToolUse z51 grunt d2)
+echo "$o" | grep -q '"deny"' && gok "and the slot is still taken for another dispatch" || gbad "duplicate event freed the slot"
+
+# hooks.json must register every event the guard relies on.
+hj="$ROOT/hooks/hooks.json"
+for ev in PreToolUse PostToolUse PostToolUseFailure SubagentStop; do
+  jq -e --arg e "$ev" '.hooks[$e] | map(.hooks[].command) | join(" ") | test("dispatch-guard.sh")' "$hj" >/dev/null 2>&1 \
+    && gok "hooks.json runs the guard on $ev" || gbad "hooks.json does not run the guard on $ev"
+done
+jq -e '.hooks.PostToolUse | map(select(.matcher == "Bash") | .hooks[].command) | join(" ") | test("script-candidate.sh")' "$hj" >/dev/null 2>&1 && gok "hooks.json runs the script note on Bash" || gbad "script note not registered"
+jq -e '.hooks.SessionEnd | map(.hooks[].command) | join(" ") | test("session-ledger.sh")' "$hj" >/dev/null 2>&1 && gok "hooks.json runs the ledger on SessionEnd" || gbad "ledger not registered"
+jq -e '[.hooks.PreToolUse[], .hooks.PostToolUseFailure[]] | all(.matcher == "^(Agent|Task)$")' "$hj" >/dev/null 2>&1 && gok "the guard is matched to the Agent and Task tools" || gbad "guard matcher changed"
+
+# The session ledger's final context.
+LD=$(mktemp -d)
+urow() { printf '{"message":{"id":"%s","usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":%s,"output_tokens":1}}}\n' "$1" "$2"; }
+fin() { printf '{"session_id":"%s","cwd":"/tmp","transcript_path":"%s"}' "$1" "$2" | COST_ROUTING_DATA="$LD" "$H/session-ledger.sh"; tail -n 1 "$LD/telemetry/budget.jsonl" | jq -r '.final_context'; }
+{ urow a 150000; printf '{"message":{"id":"cut","usa'; } > "$LD/t1.jsonl"
+[ "$(fin f1 "$LD/t1.jsonl")" = 150005 ] && gok "final context survives a cut-off last line" || gbad "cut-off last line lost the final context"
+{ urow a 150000; echo '{"message":"a plain string"}'; echo '[1,2]'; echo 'not json'; } > "$LD/t2.jsonl"
+[ "$(fin f2 "$LD/t2.jsonl")" = 150005 ] && gok "final context survives odd lines" || gbad "odd lines lost the final context"
+{ urow a 150000; printf '{"message":{"id":"syn","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}\n'; } > "$LD/t3.jsonl"
+[ "$(fin f3 "$LD/t3.jsonl")" = 150005 ] && gok "final context skips an entry with no tokens" || gbad "zero-usage entry became the final context"
+{ urow a 150000; for k in $(seq 1 90); do echo '{"type":"note"}'; done; } > "$LD/t4.jsonl"
+[ "$(fin f4 "$LD/t4.jsonl")" = 150005 ] && gok "final context is found behind 90 trailing lines" || gbad "trailing lines hid the final context"
+[ "$(fin f5 "$LD/missing.jsonl")" = 0 ] && gok "a missing transcript records 0" || gbad "missing transcript"
+rm -rf "$LD"
+
 # Turning the ledger off must not skip the clean-up.
 LD=$(mktemp -d); mkdir -p "$LD/state/dispatch/zz"; : > "$LD/state/dispatch/zz/m"; : > "$LD/state/dispatch/zz.manifest"
 printf '{"session_id":"zz","cwd":"/tmp"}' | COST_ROUTING_DATA="$LD" COST_ROUTING_LEDGER_OFF=1 "$H/session-ledger.sh"
@@ -239,7 +365,8 @@ mkjson() {
     "${2:-Bash}" "$(jq -Rn --arg c "$1" '$c')"
 }
 SC_LOGS=""
-newlog() { l=$(mktemp "${TMPDIR:-/tmp}/shapes.XXXXXX") ; : > "$l" ; SC_LOGS="$SC_LOGS $l" ; echo "$l" ; }
+SCD=$(mktemp -d)
+newlog() { l=$(mktemp "$SCD/shapes.XXXXXX") ; : > "$l" ; echo "$l" ; }
 ok()   { echo "  ok   PASS  $1"; pass=$((pass+1)); }
 bad()  { echo "  FAIL      $1"; fail=$((fail+1)); }
 
@@ -362,8 +489,8 @@ scv 'TOKEN=FakeEnv1 npm run build -- --prod'
 if [ ! -s "$LV" ]; then bad "value tests logged nothing, so they prove nothing"
 elif grep -qiE 'fake|ghp_|bob' "$LV"; then bad "an argument value reached the shape ledger: $(grep -iE 'fake|ghp_|bob' "$LV" | head -1 | cut -f3)"
 else ok "no argument value reaches the ledger ($(wc -l < "$LV" | tr -d ' ') shapes checked)"; fi
-if grep -q 'curl -H A --token A' "$LV" && grep -q 'npm run A -- --prod' "$LV"; then ok "program, subcommand and flag names are kept"
-else bad "shape lost its structure: $(cut -f3 "$LV" | head -3 | tr '\n' '|')"; fi
+if cut -f3 "$LV" | grep -qx 'curl' && cut -f3 "$LV" | grep -qx 'npm run'; then ok "the label names the command"
+else bad "label lost the command: $(cut -f3 "$LV" | head -3 | tr '\n' '|')"; fi
 # The log must be owner-only even when the hook is the one that creates it.
 PD=$(mktemp -d); chmod 755 "$PD"
 mkjson 'gradle build --console=plain --offline' | ( umask 022; COST_ROUTING_SHAPE_LOG="$PD/new/shapes.tsv" "$H/script-candidate.sh" >/dev/null )
@@ -372,7 +499,13 @@ perm=$(ls -l "$PD/new/shapes.tsv" 2>/dev/null | cut -c1-10)
 rm -rf "$PD"
 
 # Exact shapes: what is skipped as a unit, and where scanning stops.
-shape() { LX=$(newlog); mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" >/dev/null; cut -f3 "$LX"; }
+shape() { mkjson "$1" | COST_ROUTING_SHAPE_PRINT=1 COST_ROUTING_SHAPE_LOG="$SCD/unused" "$H/script-candidate.sh"; }
+label() { LX=$(newlog); mkjson "$1" | COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" >/dev/null; cut -f3 "$LX"; }
+eql() { got=$(label "$1"); [ "$got" = "$2" ] && ok "label: $3" || bad "label: $3: got [$got], want [$2]"; }
+eql 'git commit -m "a b" --amend | tee out.log' 'git commit | tee' "listed command words and subcommands"
+eql 'mytool --flag x && ./bin/other y; python3 -c "p"' '_ && _ ; python3' "any other command word is written as _"
+eql 'git frobnicate --x; docker secretsub y' 'git ; docker' "an unlisted subcommand is not written"
+
 eqs() { got=$(shape "$1"); [ "$got" = "$2" ] && ok "shape: $3" || bad "shape: $3: got [$got], want [$2]"; }
 eqs "$(printf 'gradle build --offline\ngit status --short')" 'gradle build --offline' "only the first line is read"
 eqs 'mytool --in x <<EOT --trailing' 'mytool --in A' "a here-document marker ends the scan"
@@ -382,6 +515,7 @@ eqs 'mytool --aa > out.txt --bb 2>&1' 'mytool --aa --bb' "a redirection and its 
 eqs 'git commit -m "a b" --amend' 'git commit -m A --amend' "a listed subcommand is kept"
 eqs 'git frobnicate-secret --amend' 'git A --amend' "an unlisted subcommand is not kept"
 eqs 'A_B=1 ./bin/tool -v -xyz --name=val --flag' 'A_B=A tool -v -xA --name=A --flag' "names kept, values replaced"
+[ ! -e "$SCD/unused" ] && ok "print mode stores nothing" || bad "print mode wrote a log"
 
 # Generated attack: a marked value is planted in every argument position and quoting
 # style this list can combine, and must never reach the ledger. Three things are kept
@@ -414,13 +548,42 @@ fz "export TOKEN=$S OTHER=\"$S\" && npm run build"
 fz "$(printf 'kubectl apply -f - <<EOF\ntoken: %s\nEOF' "$S")"
 fz "$(printf 'python3 tool.py --a 1\n%s --b' "$S")"
 fz "$(printf 'docker run \\\n  -e K=%s \\\n  %s img' "$S" "$S")"
-if [ ! -s "$LF" ]; then bad "generated attack logged nothing, so it proves nothing"
+logged=$(wc -l < "$LF" | tr -d ' ')
+if [ "$logged" -lt $((cases * 6 / 10)) ]; then bad "generated attack: only $logged of $cases commands were logged, so it proves little"
 elif grep -q 'Zq9' "$LF"; then bad "generated attack: a value reached the ledger in $(grep -c 'Zq9' "$LF") of $cases cases, first: $(grep 'Zq9' "$LF" | head -1 | cut -f3)"
-else ok "generated attack: no value reaches the ledger ($cases commands, $(wc -l < "$LF" | tr -d ' ') logged)"; fi
-if cut -f3 "$LF" | grep -qE '[^A-Za-z0-9_ .+=|;&-]'; then bad "ledger holds a character outside the allowed set: $(cut -f3 "$LF" | grep -E '[^A-Za-z0-9_ .+=|;&-]' | head -1)"
-else ok "ledger lines use only the allowed characters"; fi
+else ok "generated attack: no value reaches the ledger ($cases commands, $logged logged)"; fi
 
-rm -f $SC_LOGS 2>/dev/null
+# The note sent back to Claude is built from the label too.
+LN=$(newlog); note=""
+for k in 1 2 3; do note=$(mkjson "mytool --alpha --beta $S 'x; $S y'" | COST_ROUTING_SHAPE_LOG="$LN" "$H/script-candidate.sh"); done
+echo "$note" | grep -q 'SCRIPT CANDIDATE' && ! echo "$note" | grep -q 'Zq9' && ! echo "$note" | grep -q -- '--alpha' && ok "the note carries the label and fingerprint only" || bad "note text: $note"
+
+# Random input: bytes drawn from shell punctuation, letters and a marker, with no
+# structure at all. Whatever the scanner makes of them, every word written must be in
+# the word file.
+LR=$(newlog)
+awk 'BEGIN { srand(20261230); n = split("a b Zq9 git npm run \" \047 ` $ ( ) { } [ ] ; | & < > \\ = - -- # ! * ? ~ : , . / \t \n x1 KEY= $( ${ <<< << [[ (( case esac in", t, " ")
+             t[++n] = " "; t[++n] = " "; t[++n] = " "
+             for (c = 1; c <= 300; c++) { s = ""; k = 3 + int(rand() * 25)
+               for (i = 1; i <= k; i++) s = s t[1 + int(rand() * n)]
+               gsub(/\n/, "\\n", s); print s } }' > "$SCD/random.txt"
+rcases=0
+while IFS= read -r line; do
+  rcases=$((rcases+1)); cmd="mytool --alpha --beta $(printf '%b' "$line")"   # the prefix keeps it from being skipped as too short
+  jq -cn --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}' | COST_ROUTING_SHAPE_LOG="$LR" "$H/script-candidate.sh" >/dev/null 2>"$SCD/random.err" || echo "exit" >> "$SCD/random.err"
+  [ -s "$SCD/random.err" ] && { echo "       stderr or non-zero exit on: $line"; break; }
+done < "$SCD/random.txt"
+[ -s "$SCD/random.err" ] && bad "random input made the hook complain" || ok "random input: the hook stays silent and exits 0 ($rcases commands)"
+awk '$1 == "p" || $1 == "s" { for (i = 2; i <= NF; i++) print $i }' "$ROOT/hooks/shape-words.txt" | sort -u > "$SCD/words.txt"
+for f in "$LF" "$LR" "$LV"; do cut -f3 "$f"; done | tr ' ' '\n' | grep -v '^$' | sort -u > "$SCD/seen.txt"
+extra=$(grep -vxF -f "$SCD/words.txt" "$SCD/seen.txt" | grep -vxE '_|[;|&]+' | head -5 | tr '\n' ' ')
+[ -z "$extra" ] && [ "$(wc -l < "$LR" | tr -d ' ')" -ge 200 ] && ok "every word in the ledger is in the word file ($(wc -l < "$SCD/seen.txt" | tr -d ' ') distinct, $(wc -l < "$LR" | tr -d ' ') random commands logged)" || bad "the ledger holds a word that is not in the word file, or too few were logged ($(wc -l < "$LR" | tr -d " ") random): [$extra]"
+badline=$(cat "$LF" "$LR" "$LV" | grep -vE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z	[0-9a-f]{12}	[A-Za-z0-9_ .+;|&-]+$' | head -1)
+[ -z "$badline" ] && ok "every ledger line is time, fingerprint, label" || bad "malformed ledger line: $badline"
+# The word file itself must hold only plain words.
+grep -vE '^(#.*|[ps]( [a-z0-9][a-z0-9+.-]*)+)$' "$ROOT/hooks/shape-words.txt" | grep -q . && bad "shape-words.txt has a line that is not plain words" || ok "the word file holds only plain lower-case words"
+
+rm -rf "$SCD"
 
 echo
 echo "=== ctx-usage ==="
@@ -456,6 +619,16 @@ out=$(CLAUDE_CONFIG_DIR="$TD/cfg" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
 echo "$out" | grep -E '^10K ' | grep -q ' 10\.00%' && ok "the listing totals workers and keeps OUT% to the main session" || bad "listing: $(echo "$out" | sed -n '3p')"
 out=$(CLAUDE_CONFIG_DIR="$TD/none" COST_ROUTING_DATA="$TD/data" "$U" 2>&1)
 echo "$out" | grep -qiE 'no such|division|unbound' && bad "no transcripts: $out" || ok "no transcripts at all prints no error"
+{ row q1 0 150000 5; printf '{"message":{"id":"syn","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}\n'; } > "$TD/syn.jsonl"
+out=$("$U" --file "$TD/syn.jsonl" 2>&1)
+echo "$out" | grep -qE '^requests +: 1$' && ok "an entry with no tokens is not a request" || bad "zero-usage entry counted: $(echo "$out" | grep requests)"
+mkdir -p "$TD/data/telemetry"
+{ echo '{"ts":"2026-01-01T00:00:00Z","event":"session_end","final_context":111,"transcript_bytes":2048,"cwd":"/one"}'; echo '{"ts":"broken'; echo '{"ts":"2026-01-02T00:00:00Z","event":"session_end","final_context":222,"transcript_bytes":4096,"cwd":"/two"}'; } > "$TD/data/telemetry/budget.jsonl"
+out=$(COST_ROUTING_DATA="$TD/data" "$U" --ledger 2>&1)
+echo "$out" | grep -q '/one' && echo "$out" | grep -q '/two' && ! echo "$out" | grep -qi 'error' && ok "a broken ledger line does not hide the others" || bad "ledger listing: $out"
+printf '2026-01-01T00:00:00Z\tabcdef012345\tgit commit\n2026-01-01T00:00:01Z\tabcdef012345\tgit commit\n2026-01-01T00:00:02Z\t0123456789ab\t_\n' > "$TD/data/telemetry/shapes.tsv"
+out=$(COST_ROUTING_DATA="$TD/data" "$U" --shapes 2>&1)
+echo "$out" | grep -E '^ +2 ' | grep -q 'abcdef012345  git commit' && ok "the shapes listing groups by fingerprint" || bad "shapes listing: $out"
 rm -rf "$TD"
 
 echo "================================"

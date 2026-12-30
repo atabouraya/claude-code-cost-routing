@@ -20,7 +20,8 @@ SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}"
 # Claude Code writes several transcript lines for one response, each repeating the same
 # usage. Every response is therefore counted once, by its message id (the last line for
 # an id wins, since that is the complete one).
-USAGE_JQ='fromjson? | select(type == "object" and .message.usage != null)
+USAGE_JQ='fromjson? | select(type == "object") | select((.message | type) == "object") | select((.message.usage | type) == "object")
+  | select(((.message.usage.input_tokens // 0) + (.message.usage.cache_creation_input_tokens // 0) + (.message.usage.cache_read_input_tokens // 0) + (.message.usage.output_tokens // 0)) > 0)
   | [ (.message.id // .uuid // ""),
       (.message.usage.input_tokens // 0),
       (.message.usage.cache_creation_input_tokens // 0),
@@ -63,7 +64,7 @@ human() { awk '{ if($1>=1e9) printf "%.2fB", $1/1e9;
 if [ "${1:-}" = "--ledger" ]; then
   [ -f "$LEDGER" ] || { echo "no ledger yet: $LEDGER"; exit 0; }
   echo "=== budget ledger (last 25) ==="
-  tail -n 25 "$LEDGER" | jq -r 'select(.event == "session_end")
+  tail -n 25 "$LEDGER" | jq -Rr 'fromjson? | select(type == "object" and .event == "session_end")
      | [.ts, (.final_context//0|tostring), ((.transcript_bytes//0)/1024|floor|tostring) + "K", (.cwd//"")] | @tsv' \
     | { printf 'ENDED\tFINAL_CONTEXT\tTRANSCRIPT\tFOLDER\n'; cat; } | column -t -s$'\t'
   exit 0
@@ -74,20 +75,21 @@ if [ "${1:-}" = "--shapes" ]; then
   N="${2:-15}"
   AT=${COST_ROUTING_SHAPE_AT:-3}
   runs=$(wc -l < "$SHAPES" | tr -d ' ')
-  distinct=$(cut -f3 "$SHAPES" | sort -u | wc -l | tr -d ' ')
+  distinct=$(cut -f2 "$SHAPES" | sort -u | wc -l | tr -d ' ')
   echo "=== command shapes by repeat count (top $N of $distinct distinct, $runs runs) ==="
-  printf "%7s  %-6s  %s\n" "RUNS" "FIRST" "SHAPE"
-  awk -F'\t' '{ c[$3]++; if (!($3 in f)) f[$3]=$1 }
-              END { for (s in c) printf "%d\t%s\t%s\n", c[s], substr(f[s],6,5), s }' "$SHAPES" \
+  printf "%7s  %-6s  %-12s  %s\n" "RUNS" "FIRST" "FINGERPRINT" "COMMANDS"
+  awk -F'\t' 'NF >= 3 { c[$2]++; if (!($2 in f)) { f[$2]=$1; l[$2]=$3 } }
+              END { for (h in c) printf "%d\t%s\t%s\t%s\n", c[h], substr(f[h],6,5), h, l[h] }' "$SHAPES" \
     | sort -rn | head -n "$N" \
-    | while IFS=$'\t' read -r n first shape; do
+    | while IFS=$'\t' read -r n first hash label; do
         mark=" "; [ "$n" -ge "$AT" ] && mark="*"
-        printf "%7s%s %-6s  %s\n" "$n" "$mark" "$first" "$(printf '%s' "$shape" | cut -c1-92)"
+        printf "%7s%s %-6s  %-12s  %s\n" "$n" "$mark" "$first" "$hash" "$(printf '%s' "$label" | cut -c1-80)"
       done
   echo
   echo "* = past the note threshold ($AT). A shape that keeps climbing and is pure plumbing"
-  echo "belongs in the project's .claude/scripts/ — see the script-first rule. Values, paths and"
-  echo "numbers are stripped, so one line here is every run of that command, whatever its args."
+  echo "belongs in the project's .claude/scripts/ — see the script-first rule. Only command"
+  echo "names from a fixed list are stored (_ stands for any other), so one line here is"
+  echo "every run of that command with the same flags, whatever its arguments."
   exit 0
 fi
 

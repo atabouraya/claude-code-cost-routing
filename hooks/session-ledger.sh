@@ -16,15 +16,15 @@ CWD=$(printf '%s' "$IN" | jq -r '.cwd // "unknown"' 2>/dev/null)
 FINAL=0; SIZE=0
 if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
   SIZE=$(wc -c < "$TRANSCRIPT" 2>/dev/null | tr -d ' ')
-  FINAL=$(tail -n 60 "$TRANSCRIPT" 2>/dev/null \
-    | jq -s 'map(select(.message.usage != null)) | last
-             | if . == null then 0
-               else (.message.usage.input_tokens // 0)
-                  + (.message.usage.cache_creation_input_tokens // 0)
-                  + (.message.usage.cache_read_input_tokens // 0)
-               end' 2>/dev/null) || FINAL=0
+  # The last entry that carries real usage. Read line by line so that a cut-off or odd
+  # line is skipped, not fatal; entries with no tokens (placeholders) are skipped too.
+  FINAL=$(tail -n 400 "$TRANSCRIPT" 2>/dev/null \
+    | jq -Rr 'fromjson? | select(type == "object") | .message? | select(type == "object") | .usage?
+              | select(type == "object")
+              | ((.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0))
+              | select(. > 0)' 2>/dev/null | tail -n 1) || FINAL=0
 fi
-[ -z "$FINAL" ] || [ "$FINAL" = "null" ] && FINAL=0
+case "$FINAL" in ''|*[!0-9]*) FINAL=0 ;; esac
 
 LEDGER="$DATA/telemetry/budget.jsonl"
 # COST_ROUTING_LEDGER_OFF stops the ledger line only; the clean-up below always runs.

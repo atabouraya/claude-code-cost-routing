@@ -328,19 +328,19 @@
     var dispatch = C([
       S({ t: "Is this a helper the hook cannot look up, or is it being started by another helper?",
           x: "The hook reads a helper’s definition file to learn what it can do. It can find this plugin’s helpers, and those defined in your project or in your own agents folder.",
-          y: "A helper from a different plugin.", n: "cost-routing:grunt, a helper defined in your project’s .claude/agents, or the built-in general-purpose helper.",
+          y: "A helper from a different plugin, or one the hook finds no definition for.", n: "cost-routing:grunt, a helper defined in your project’s .claude/agents, or the built-in general-purpose helper.",
           w: "The hook cannot tell whether an unknown helper edits files, so it does not interfere.",
           m: "hooks/dispatch-guard.sh" }, go("It is not tracked, so this check cannot protect against clashes with it.")),
       S({ t: "Is this helper able to edit your files?",
           x: "Some helpers change code. Others only read and report.",
           y: "grunt and builder.", n: "scout, architect and oracle only read; digest writes only its own summary file.",
           w: "Read-only helpers can run side by side freely.",
-          m: "hooks/dispatch-guard.sh", d: "The hook reads the tools entry in the helper’s definition, written on one line or as a list. Edit, Write or * means it can edit, unless the definition also says concurrency: parallel, as digest’s does. A definition with no tools entry can use every tool, so it counts as one that can edit, unless it gives up both Edit and Write under disallowedTools. A dispatch that names no helper runs as the general-purpose helper and is counted too. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
+          m: "hooks/dispatch-guard.sh", d: "The hook finds the helper’s definition by its name line and reads it strictly. A helper counts as one that can edit unless its definition lists its tools and none of them edits, or gives up both Edit and Write under disallowedTools, or says concurrency: parallel, as digest’s does. A definition the hook cannot read exactly counts as one that can edit. A dispatch that names no helper runs as the general-purpose helper and is counted too. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
       S({ t: "Has Claude already written down which helper owns which files?",
           x: "That list is called a manifest. The orchestrate skill writes it before starting several helpers.",
           y: "You approved a task table and the list was saved.", n: "Claude is starting a second helper on impulse.",
           w: "Two helpers editing one file can silently lose an edit, and finding and redoing it costs more than the helpers saved.",
-          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook checks that it names at least one file and that no file is listed under two helpers. It cannot see which files a helper goes on to edit. Once a valid one is written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
+          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook reads it strictly: one line per helper, then the files or folders it owns as paths relative to the project. It refuses a manifest with an absolute path, a path with “..” or a pattern, and one that gives the same file, or a folder and a file inside it, to two helpers. It cannot see which files a helper goes on to edit. Once a valid one is written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
       S({ t: "Is another editing helper still running?",
           x: "The hook keeps a marker for each editing helper it let start, and removes the marker when that helper reports back.",
           y: "builder is still working on the login module.", n: "The previous grunt has reported back.",
@@ -359,7 +359,7 @@
           x: "Commands that differ only in quoted text, paths or numbers count as the same kind, across all sessions.",
           y: "The last 20 commits this morning, the last 5 an hour later, the last 50 now.", n: "The first or second time.",
           w: "A script would do it in one step and print only a summary.",
-          m: "hooks/script-candidate.sh", d: "The command as typed is not stored. Only the command word, the names of flags, and one subcommand from a fixed list for well-known tools are logged, under ~/.claude/cost-routing/telemetry. Every other word is replaced by a placeholder. COST_ROUTING_SHAPE_AT and COST_ROUTING_SHAPE_AGAIN change the two counts, and COST_ROUTING_SHAPE_OFF turns the hook off." },
+          m: "hooks/script-candidate.sh", d: "The command as typed is not stored. Each run is logged under ~/.claude/cost-routing/telemetry as a 12-digit fingerprint of the simplified command and a label. The label can only contain command names and subcommands from the fixed list in hooks/shape-words.txt; any other command is written as “_”. COST_ROUTING_SHAPE_AT and COST_ROUTING_SHAPE_AGAIN change the two counts, and COST_ROUTING_SHAPE_OFF turns the hook off." },
         L("advise", "Claude gets a note: this could be a script", "It suggests moving the command into the project’s .claude/scripts folder, and ignoring the note if the judgment differs each time. Nothing is refused."))
     ], L("allow", "Nothing happens", "The simplified form of the command is counted, and you notice nothing."));
 
