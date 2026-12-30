@@ -172,6 +172,20 @@
   </header>
   <main>
     <div id="how"></div>
+    <section class="after" aria-labelledby="default-h">
+      <h2 id="default-h">What Claude Code does without this plugin</h2>
+      <p>The steps below only make sense next to the default behaviour, so here it is first.</p>
+      <ul class="plain">
+        <li><b>One model does everything.</b> The main conversation runs on the model your plan or your own choice sets, Opus on most plans, and stays on it for the whole session.</li>
+        <li><b>Helpers cost the same as the main conversation.</b> A helper with no model of its own inherits the main conversation’s model, so handing work to it saves nothing on price.</li>
+        <li><b>Nothing decides by cost.</b> Whether to use a helper is left to Claude’s judgment, from the task and each helper’s description.</li>
+        <li><b>Nothing stops two helpers editing the same file.</b> A helper can be run in its own copy of the code, but only when asked.</li>
+        <li><b>The conversation keeps growing.</b> Everything the main conversation reads stays in it and is sent again on every step, until Claude Code summarises it automatically. A helper returns only its final report.</li>
+        <li><b>Effort is the same for every task</b>, medium by default on current models.</li>
+      </ul>
+      <p>The plugin changes four of these: helpers get a fixed, cheaper model; a short list of questions decides who does the work; a second editing helper is blocked until file ownership is written down; and the rules send wide reading and bulk data outside the main conversation. It does not change the main model, caching, or the automatic summarising.</p>
+    </section>
+
     <div class="bar">
       <button class="expand" type="button" id="expand">Open all exact rules</button>
     </div>
