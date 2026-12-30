@@ -1,5 +1,6 @@
 {
   "name": "claude-code-cost-routing",
+  "description": "The cost-routing plugin for Claude Code.",
   "owner": {
     "name": "atabouraya"
   },
