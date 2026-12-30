@@ -340,7 +340,7 @@
           x: "That list is called a manifest. The orchestrate skill writes it before starting several helpers.",
           y: "You approved a task table and the list was saved.", n: "Claude is starting a second helper on impulse.",
           w: "Two helpers editing one file can silently lose an edit, and finding and redoing it costs more than the helpers saved.",
-          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook checks only that it exists and is not empty. It does not compare file names. Once written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
+          m: "hooks/dispatch-guard.sh", d: "The manifest is kept under ~/.claude/cost-routing/state/dispatch, one per session. The hook checks that it is not empty and that no file is listed under two helpers. It cannot see which files a helper goes on to edit. Once a valid one is written, it applies to the rest of that session." }, go("Several editing helpers may now run together. This one is noted as running.")),
       S({ t: "Is another editing helper still running?",
           x: "The hook keeps a marker for each editing helper it let start, and removes the marker when that helper reports back.",
           y: "builder is still working on the login module.", n: "The previous grunt has reported back.",

@@ -4,6 +4,7 @@
 # Deliberately cheap: records the final context size from the tail of the transcript
 # rather than walking it. Full accounting is `ctx-usage`, run on demand.
 set -uo pipefail
+umask 077
 
 [ -n "${COST_ROUTING_LEDGER_OFF:-}" ] && exit 0
 DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
@@ -34,6 +35,13 @@ jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg sid "$SID" --arg cwd "$CW
     final_context:$final, transcript_bytes:$size}' \
   >> "$LEDGER" 2>/dev/null
 
-# The one-writer guard's markers for this session are no longer needed.
-rm -rf "$DATA/state/dispatch/$SID" "$DATA/state/dispatch/$SID.manifest" 2>/dev/null
+chmod 600 "$LEDGER" 2>/dev/null
+
+# The one-writer guard's state for this session is no longer needed. Only for a plain
+# id: an empty or odd value must never widen what gets removed.
+case "$SID" in
+  ''|*[!A-Za-z0-9_-]*) ;;
+  *) rm -rf "$DATA/state/dispatch/$SID" "$DATA/state/dispatch/$SID.manifest" \
+            "$DATA/state/dispatch/$SID.lock" 2>/dev/null ;;
+esac
 exit 0
