@@ -106,7 +106,7 @@ mkjson() {
     "${2:-Bash}" "$(jq -Rn --arg c "$1" '$c')"
 }
 SC_LOGS=""
-newlog() { l=$(mktemp -t shapes) ; : > "$l" ; SC_LOGS="$SC_LOGS $l" ; echo "$l" ; }
+newlog() { l=$(mktemp "${TMPDIR:-/tmp}/shapes.XXXXXX") ; : > "$l" ; SC_LOGS="$SC_LOGS $l" ; echo "$l" ; }
 ok()   { echo "  ok   PASS  $1"; pass=$((pass+1)); }
 bad()  { echo "  FAIL      $1"; fail=$((fail+1)); }
 
