@@ -70,7 +70,7 @@ SHAPE=$(printf '%s\n' "$CMD" \
             else w = "A"
             emit(w); continue
           }
-          if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { sub(/=.*/, "=A", w); emit(w); continue }
+          if (w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { sub(/=.*/, "=A", w); emit(length(w) <= 42 ? w : "A"); continue }
           pos++
           if (pos == 1) {
             sub(/^.*\//, "", w)
