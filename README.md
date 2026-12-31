@@ -237,7 +237,9 @@ Everything the hooks write lives under one directory:
   killed without reporting that it stopped keeps its slot for up to 4 hours
   (`COST_ROUTING_WORKER_TTL`), and a worker that really runs longer than that stops
   being counted. A worker whose launch report the guard does not recognise, and a
-  foreground worker, are counted for 30 minutes at most. To clear a slot by hand, delete the session's folder under
+  foreground worker, are counted for 30 minutes at most. If Claude Code ever reported
+  the start of a dispatch again after that dispatch had finished, it would hold a slot
+  for the same 30 minutes. To clear a slot by hand, delete the session's folder under
   `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
