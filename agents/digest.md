@@ -2,7 +2,6 @@
 name: digest
 description: Compresses a large artifact that is already on disk — a build log, gradle output, JSON dump, CI log, Jira/Figma dump, test report — into a short digest file. Use whenever the answer is somewhere inside a file too big to read into context. It writes the digest to a path and reports the path plus a few lines; the artifact itself never enters any context.
 tools: Bash, Read, Write
-concurrency: parallel
 model: haiku
 effort: low
 ---

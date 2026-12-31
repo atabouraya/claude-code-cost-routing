@@ -10,10 +10,8 @@
 # manifest is what the `orchestrate` skill does before it fans out.
 #
 # How it decides, in one sentence each:
-#   - An agent is an EDITOR unless a definition is found for it and every definition
-#     found proves otherwise, in one of the exact forms listed further down. Anything
-#     else in a definition (an unknown tool, another spelling, another layout) makes it
-#     an editor.
+#   - An agent is an EDITOR unless its name is on the read-only list further down.
+#     The guard never reads an agent's definition.
 #   - A manifest unlocks the guard only if every line is in the exact form listed
 #     further down and no file or folder is owned twice. Anything else is refused.
 #
@@ -28,10 +26,11 @@
 # It fails OPEN, saying nothing, when it cannot do its own bookkeeping: bad JSON, a
 # missing state folder, a session id that is not a plain id, a lock it cannot get. A
 # dispatch whose own id is missing or not plain is still refused while another editor
-# is in flight, but cannot hold a slot itself. It does not fail open on a definition or
-# a manifest it cannot read: those count as an editor and as no manifest.
+# is in flight, but cannot hold a slot itself. It does not fail open on a manifest
+# it cannot read: that counts as no manifest.
 #
-# Tune with: COST_ROUTING_DISPATCH_TTL, COST_ROUTING_WORKER_TTL, COST_ROUTING_DISPATCH_OFF
+# Tune with: COST_ROUTING_READONLY_AGENTS, COST_ROUTING_DISPATCH_TTL,
+# COST_ROUTING_WORKER_TTL, COST_ROUTING_DISPATCH_OFF
 set -uo pipefail
 umask 077
 export LC_ALL=C
@@ -52,13 +51,14 @@ case "$WORKER_TTL" in ''|*[!0-9]*) WORKER_TTL=14400 ;; esac
 TTL=$((10#$TTL)); WORKER_TTL=$((10#$WORKER_TTL))          # a leading 0 is not octal
 DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
 PLUGIN_NAME=${COST_ROUTING_PLUGIN_NAME:-cost-routing}
-PLUGIN_ROOT=${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)}
 
 IN=$(cat)
 EVENT=$(printf '%s' "$IN" | jq -r '.hook_event_name // ""' 2>/dev/null) || exit 0
 SID=$(printf '%s' "$IN" | jq -r '.session_id // ""' 2>/dev/null) || exit 0
 TUID=$(printf '%s' "$IN" | jq -r '.tool_use_id // ""' 2>/dev/null) || exit 0
-TYPE=$(printf '%s' "$IN" | jq -r '.tool_input.subagent_type? // ""' 2>/dev/null) || exit 0
+# The agent's name, exactly as given: the x keeps a trailing line break from being lost.
+TYPE=$(printf '%s' "$IN" | jq -r '((.tool_input.subagent_type? // "") | if type == "string" then . else tojson end) + "x"' 2>/dev/null) || exit 0
+TYPE=${TYPE%x}
 ISOLATION=$(printf '%s' "$IN" | jq -r '.tool_input.isolation? // ""' 2>/dev/null) || ISOLATION=""
 
 # These values become file names. Anything but a plain id is refused, so an empty or
@@ -153,168 +153,31 @@ fi
 [ "$ISOLATION" = "worktree" ] && exit 0
 
 # ---- PreToolUse: can this agent edit? ------------------------------------------------
-# A plugin agent is dispatched as <plugin>:<name>; a project or personal agent by its
-# name. Another plugin's agents cannot be located from here, so they are let through,
-# and so is a name with no definition that is not a known built-in.
-#
-# A definition proves an agent READ-ONLY only when its frontmatter is in this exact
-# form, and nothing else is in it:
-#   - it opens with a line that is exactly --- and closes with another
-#   - every other line is blank, or `key: value` starting at the first column, where
-#     the value sits on that one line and is plain text that starts with a letter or
-#     digit and has no ": " and no " #", or is wrapped in one pair of quotes with no
-#     quote or backslash inside. No comments, no continuation lines, no --- elsewhere.
-#   - the tools are given as
-#       tools: Read, Grep          one line, comma separated
-#       tools: [Read, Grep]        one line, in brackets
-#       tools:                     or one per line
-#         - Read
-#     and every tool is one from the list in the program below (none of which edits
-#     files) or an MCP tool, optionally followed by (a pattern);
-#   - or there is no `tools` key, and `disallowedTools`, in one of the same forms, names
-#     Edit, Write and NotebookEdit, each with no pattern.
-# The keys must be spelled exactly `tools` and `disallowedTools`. A definition is
-# PARALLEL, and also let through, if it is in that form and says `concurrency: parallel`.
-# Anything else is an editor.
+# The guard does not read agent definitions. An agent is READ-ONLY, and let through,
+# only when its name is on a list; every other agent counts as an editor. On the list:
+#   - this plugin's scout, architect, oracle and digest, by bare name or as
+#     <plugin>:<name> (digest writes only its own digest file);
+#   - the built-in Explore and Plan agents;
+#   - names you add, in COST_ROUTING_READONLY_AGENTS or in the file
+#     <data dir>/readonly-agents: separated by commas, spaces or line breaks, with
+#     anything after a # ignored. Write a plugin's agent as <plugin>:<name>.
+# Names are compared whole, without regard to case. A name with anything but letters,
+# digits and : . _ - in it is never on the list.
 [ -z "$TYPE" ] && TYPE=general-purpose   # no type given: Claude Code uses the general-purpose agent
 lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
-AGENTS_PROJECT="${CLAUDE_PROJECT_DIR:-$PWD}/.claude/agents"
-AGENTS_PERSONAL="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents"
-case "$(lower "$TYPE")" in
-  "$(lower "$PLUGIN_NAME")":*) NAME=${TYPE#*:}; set -- "$PLUGIN_ROOT/agents" ;;
-  *:*) NAME=$TYPE; set -- "$AGENTS_PROJECT" "$AGENTS_PERSONAL" ;;   # your own agent may have a colon in its name
-  *) NAME=$TYPE; set -- "$AGENTS_PROJECT" "$AGENTS_PERSONAL" "$PLUGIN_ROOT/agents" ;;
-esac
-[ -n "${COST_ROUTING_AGENT_DIR:-}" ] && set -- "$COST_ROUTING_AGENT_DIR"
-[ -n "$NAME" ] || exit 0
-
-# Prints "editor", "readonly" or "parallel" for one definition file, or nothing if the
-# file is not a definition of the agent named in `want`. Names are compared without
-# regard to case, spaces, - and _. A file whose own name cannot be read for certain
-# counts as a definition of every agent.
-classify() {
-  WANT="$NAME" BASE="$(basename "$1" .md)" awk '
-    function trim(x) { gsub(/^[ \t]+|[ \t]+$/, "", x); return x }
-    function norm(x) { x = tolower(x); gsub(/[ _-]/, "", x); return x }
-    function unq(x) {
-      if (x ~ /^"[^"\\]*"$/ || x ~ /^\047[^\047\\]*\047$/) return substr(x, 2, length(x) - 2)
-      return x
-    }
-    # A value YAML reads as one scalar that ends on this line.
-    function plain(v) {
-      if (v ~ /^"[^"\\]*"$/ || v ~ /^\047[^\047\\]*\047$/) return 1
-      if (v !~ /^[A-Za-z0-9]/) return 0
-      if (v ~ /: / || v ~ / #/ || v ~ /:$/) return 0
-      return 1
-    }
-    function item(k, x,   nm) {
-      x = trim(x)
-      if (x !~ /^[A-Za-z][A-Za-z0-9_-]*[*]?(\([^()]*\))?$/) return 0
-      nm = x; sub(/\(.*$/, "", nm)
-      cnt[k]++
-      if (k == "tools") { if (!(nm in safe) && nm !~ /^mcp__[A-Za-z0-9_-]+[*]?$/) unsafe = 1 }
-      else if (x == nm) dis[nm] = 1                    # given up whole, not for a pattern
-      return 1
-    }
-    # A comma list, split outside parentheses. Returns 0 unless every piece is an item.
-    function items(k, v,   i, ch, depth, cur) {
-      depth = 0; cur = ""
-      for (i = 1; i <= length(v); i++) {
-        ch = substr(v, i, 1)
-        if (ch == "(") depth++
-        else if (ch == ")") { depth--; if (depth < 0) return 0 }
-        if (ch == "," && depth == 0) { if (!item(k, cur)) return 0; cur = "" } else cur = cur ch
-      }
-      if (depth != 0) return 0
-      return item(k, cur)
-    }
-    BEGIN {
-      want = norm(ENVIRON["WANT"])
-      n = split("Read Grep Glob Bash LSP WebFetch WebSearch TodoWrite Task Agent BashOutput KillShell KillBash NotebookRead Skill ToolSearch ListMcpResourcesTool ReadMcpResourceTool SlashCommand ExitPlanMode EnterPlanMode AskUserQuestion TaskOutput TaskStop Monitor", a, " ")
-      for (i = 1; i <= n; i++) safe[a[i]] = 1
-      if (norm(ENVIRON["BASE"]) == want) match_ = 1
-    }
-    { sub(/\r$/, "") }                                 # Windows line endings
-    NR == 1 {
-      if ($0 ~ /^---[ \t]*$/) fm = 1
-      else { bad = 1; done = 1; if (index($0, "---")) fm = 1 }
-      next
-    }
-    done {                                             # the body: a name line here still counts
-      if ($0 ~ /^[ \t]*name[ \t]*:/) { v = $0; sub(/^[^:]*:/, "", v); if (norm(unq(trim(v))) == want) match_ = 1 }
-      next
-    }
-    /^---[ \t]*$/ { closed = 1; done = 1; next }
-    {
-      line = $0
-      # A line that may be a name, in any spelling.
-      if (tolower(line) ~ /^[ \t"\047]*name[ \t"\047]*:/) {
-        v = line; sub(/^[^:]*:/, "", v); v = trim(v)
-        if (line ~ /^name:[ \t]/ && plain(v)) { clean = 1; if (norm(unq(v)) == want) match_ = 1 }
-        else wild = 1
-      }
-      # Characters that some readers take as a line break, and other control characters.
-      if (line ~ /[\001-\010\013-\037\177]/ || index(line, "\302\205") || index(line, "\342\200\250") || index(line, "\342\200\251")) { bad = 1; next }
-      if (line ~ /^[ \t]*$/) next
-      if (index(line, "---")) { bad = 1; next }
-      if (line ~ /^[ \t]*-[ \t]+[^ \t]/) {             # a list item
-        x = line; sub(/^[ \t]*-[ \t]+/, "", x)
-        if (cur == "" || !item(cur, x)) bad = 1
-        next
-      }
-      cur = ""
-      if (line !~ /^[A-Za-z][A-Za-z0-9_-]*:([ \t]|$)/) { bad = 1; next }
-      key = line; sub(/:.*$/, "", key)
-      val = line; sub(/^[^:]*:/, "", val); val = trim(val)
-      lk = tolower(key)
-      if (lk == "tools" || lk == "disallowedtools" || lk == "concurrency") {
-        wantkey = (lk == "disallowedtools") ? "disallowedTools" : lk
-        if (key != wantkey || seen[lk]++) { bad = 1; next }        # another spelling, or given twice
-      }
-      if (lk == "tools" || lk == "disallowedtools") {
-        if (val == "") cur = lk
-        else if (val ~ /^\[.*\]$/) { if (!items(lk, substr(val, 2, length(val) - 2))) bad = 1 }
-        else if (!items(lk, val)) bad = 1
-      }
-      else if (!plain(val)) bad = 1
-      else if (lk == "concurrency" && unq(val) == "parallel") par = 1
-    }
-    END {
-      if (fm && !clean) wild = 1                       # its name cannot be read for certain
-      if (!match_ && !wild) exit
-      if (bad || !closed) print "editor"
-      else if (par) print "parallel"
-      else if (seen["tools"]) print ((cnt["tools"] > 0 && !unsafe) ? "readonly" : "editor")
-      else print ((("Edit" in dis) && ("Write" in dis) && ("NotebookEdit" in dis)) ? "readonly" : "editor")
-    }' "$1" 2>/dev/null
-}
-
-# Every definition of this name, in every folder that applies, is checked. If any of
-# them is an editor, the agent is an editor: the guard cannot tell which one Claude
-# Code will load. A folder that cannot be listed in full, or holds more than 500
-# definitions, counts as holding an editor.
-KINDS=""
-for d in "$@"; do
-  [ -d "$d" ] || continue
-  LIST=$(find -L "$d" -type f -name '*.md' 2>/dev/null) || KINDS="$KINDS editor"
-  [ -n "$LIST" ] || continue
-  [ "$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')" -gt 500 ] && KINDS="$KINDS editor"
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    k=$(classify "$f") || k=editor
-    [ -n "$k" ] && KINDS="$KINDS $k"
-  done <<EOF
-$(printf '%s\n' "$LIST" | head -500)
-EOF
-done
-case "$KINDS" in
-  *editor*) ;;                                         # at least one definition can edit
-  '') # No definition. These built-ins can edit; anything else unknown is let through.
-      case "$(lower "$TYPE" | tr -d ' _-')" in
-        generalpurpose|claude|fork) ;;
-        *) exit 0 ;;
-      esac ;;
-  *) exit 0 ;;                                         # every definition is read-only or parallel
+case "$TYPE" in
+  *[!A-Za-z0-9:._-]*) ;;                               # not a plain name: an editor
+  *)
+    LT=$(lower "$TYPE"); N=$LT
+    case "$LT" in "$(lower "$PLUGIN_NAME")":*) N=${LT#*:} ;; esac
+    case "$N" in scout|architect|oracle|digest|explore|plan) exit 0 ;; esac
+    NL='
+'
+    ADDED=$( { printf '%s\n' "${COST_ROUTING_READONLY_AGENTS:-}"
+               [ -f "$DATA/readonly-agents" ] && head -c 65536 "$DATA/readonly-agents" 2>/dev/null
+               :; } | tr -d '\r' | sed 's/#.*//' | tr ', \t' '\n\n\n' | tr 'A-Z' 'a-z' ) || ADDED=""
+    case "$NL$ADDED$NL" in *"$NL$LT$NL"*) exit 0 ;; esac
+    ;;
 esac
 
 # A dispatch with no usable id cannot hold a slot of its own, but it is still refused
@@ -390,10 +253,10 @@ if [ "$INFLIGHT" -ge 1 ] && { [ "$MSTATE" = dup ] || [ "$MSTATE" = bad ]; }; the
 fi
 
 if [ "$INFLIGHT" -ge 1 ]; then
-  jq -cn --arg a "$TYPE" --arg m "$MANIFEST" \
+  jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg r "$DATA/readonly-agents" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
-      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (worker name and a colon, then the files or folders it owns, as paths relative to the project, for example \"builder: src/api lib/util.ts\") to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Workers whose listed tools cannot edit (scout, architect, oracle) and digest are never blocked, so fan those out freely.")}}'
+      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (worker name and a colon, then the files or folders it owns, as paths relative to the project, for example \"builder: src/api lib/util.ts\") to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Agents on the read-only list (scout, architect, oracle, digest, Explore, Plan) are never blocked, so fan those out freely. If " + $a + " never edits files, add its name to COST_ROUTING_READONLY_AGENTS or to " + $r + ".")}}'
   finish
 fi
 

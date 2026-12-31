@@ -85,7 +85,7 @@ helper runs on Opus too.
 | `architect` (Opus) | One hard judgment call. Read-only. |
 | `oracle` (Fable) | One question that Opus failed on, is expensive to undo, or must be held in mind all at once. Read-only. |
 | `orchestrate` skill | Turns a spec or backlog into a task table with file ownership, then dispatches. |
-| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. Covers this plugin's workers, your own agents and the built-in general-purpose agent. |
+| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. Every agent counts as one that can edit unless its name is on a short read-only list, which you can add to. |
 | `script-candidate` hook | Points out a command shape once it has repeated three times. Advice only. |
 | `session-ledger` hook | Appends one line per session: final context size and transcript size. |
 | `ctx-usage` | Shows where sessions' tokens went, from local transcripts. |
@@ -192,6 +192,7 @@ Everything the plugin writes lives under one directory:
 |---|---|
 | `COST_ROUTING_DATA` | Data directory |
 | `COST_ROUTING_DISPATCH_OFF` | Set to turn the one-writer guard off |
+| `COST_ROUTING_READONLY_AGENTS` | Names of agents that never edit files, added to the guard's read-only list |
 | `COST_ROUTING_DISPATCH_TTL` | Seconds, rounded up to whole minutes, before the slot of a dispatch that never reported back is freed (default 1800) |
 | `COST_ROUTING_WORKER_TTL` | Seconds, rounded up to whole minutes, before the slot of a started worker that never reported stopping is freed (default 14400) |
 | `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
@@ -203,25 +204,19 @@ Everything the plugin writes lives under one directory:
 
 - `oracle` is pinned to Fable. If your plan has no Fable access, change `model:` in
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
-- The one-writer guard looks for an agent's definition in your project's
-  `.claude/agents`, your personal agents folder and this plugin, in any subfolder,
-  following links. A file counts as a definition of the agent if its file name or a
-  `name:` line in it matches, without regard to case, spaces, `-` and `_`. If several
-  match, the agent is an editor when any of them is. A definition whose own name the
-  guard cannot read for certain counts for every agent, and so does a folder it cannot
-  list in full or that holds more than 500 definitions. The built-in general-purpose
-  agent is an editor. The guard cannot see another plugin's agents, so it lets those
-  through, along with any agent it finds no definition for.
-- The guard accepts only one exact form as proof that an agent cannot edit. Every line
-  of the definition's header must be `key: value` on one line, with a plain value or
-  one in a single pair of quotes: no comments, no values that run over several lines.
-  `tools` must be written on one line, in brackets on one line, or as a list, and every
-  tool must be one the guard knows not to edit files, or an MCP tool. Or there is no
-  `tools`, and `disallowedTools` names `Edit`, `Write` and `NotebookEdit` with no
-  pattern. The keys must be spelled exactly so. Anything else, including a tool the
-  guard does not know, makes the agent an editor. Many hand-written agents will not be
-  in this form; the cost is a block that a manifest lifts. `concurrency: parallel` in a
-  definition of that form lets an agent through whatever its tools.
+- The one-writer guard does not read agent definitions. It lets an agent run beside
+  an editor only when the agent's name is on its read-only list: this plugin's `scout`,
+  `architect`, `oracle` and `digest` (which writes only its own digest file), and the
+  built-in `Explore` and `Plan`. Every other agent counts as one that can edit,
+  including another plugin's agents and read-only agents of your own.
+- To add an agent that never edits files, put its name in
+  `COST_ROUTING_READONLY_AGENTS`, or in a file named `readonly-agents` in the data
+  directory. Separate names with commas, spaces or line breaks; anything after a `#` is
+  ignored. Write a plugin's agent as `plugin:name`. Names are matched whole, without
+  regard to case, and may hold only letters, digits and `: . _ -`.
+- The list goes by name only. The guard takes your word for a name you add, and an
+  agent of your own that reuses a listed name such as `scout` is let through whatever
+  its tools.
 - A worker dispatched with its own worktree is not blocked and does not block others.
 - The manifest is accepted only in an exact form: one line per task, starting with the
   worker's name and a colon, then the files or folders it owns as paths relative to
