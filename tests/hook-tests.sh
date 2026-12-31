@@ -463,6 +463,45 @@ COST_ROUTING_PLUGIN_NAME=acme editor zv13 cost-routing:scout "and the default pr
 m_denies zv14 'builder: src/a.ts\ngrunt: src\n' "a file, then the folder it is in"
 m_denies zv15 'builder: src/.\ngrunt: src/a.ts\n' "a folder written with a trailing /."
 
+# Found by the eighth review.
+AS=',"tool_response":{"status":"async_launched","agentId":"ag1"}'
+stop() { printf '{"hook_event_name":"SubagentStop","session_id":"%s","agent_id":"%s"}' "$1" "$2" | "$H/dispatch-guard.sh"; }
+o=$(dg PreToolUse zw1 builder k1); stop zw1 ag1; o=$(dg PostToolUse zw1 builder k1 "$AS"); o=$(dg PostToolUse zw1 builder k1 "$AS")
+[ -z "$(dg PreToolUse zw1 grunt k2)" ] && gok "a launch report delivered twice after the stop records nothing" || gbad "repeated launch report held the slot"
+o=$(dg PreToolUse zw2 builder k1); o=$(dg PostToolUse zw2 builder k1 "$AS"); stop zw2 ag1; o=$(dg PostToolUse zw2 builder k1 "$AS")
+[ -z "$(dg PreToolUse zw2 grunt k2)" ] && gok "a launch report repeated after the worker stopped records nothing" || gbad "replayed launch report held the slot"
+o=$(dg PreToolUse zw3 builder k1); o=$(dg PreToolUse zw3 builder k1); stop zw3 ag1; stop zw3 ag1; o=$(dg PostToolUse zw3 builder k1 "$AS"); o=$(dg PostToolUse zw3 builder k1 "$AS")
+[ -z "$(dg PreToolUse zw3 grunt k2)" ] && gok "every event delivered twice still frees the slot" || gbad "doubled events held the slot"
+[ -z "$(mf zw4 'cost-routing:builder: src/a.ts\ncost-routing:grunt: src/b.ts\n')" ] && gok "manifest accepted: worker names with the plugin prefix" || gbad "prefixed worker names refused"
+o=$(dg PreToolUse zw5 scout k1); : > "$SD/zw5/.DS_Store"; : > "$SD/zw5/notes.txt"
+[ -z "$(dg PreToolUse zw5 builder k2)" ] && gok "a stray file in the state folder is not counted as an editor" || gbad "stray file counted as an editor"
+mkdir -p "$SD/keepz"; : > "$SD/keepz/t-m"
+printf '{"session_id":"kee\\u0000pz","cwd":"/tmp"}' | "$H/session-ledger.sh"; printf '{"session_id":"keepz\\n","cwd":"/tmp"}' | "$H/session-ledger.sh"
+[ -f "$SD/keepz/t-m" ] && gok "session end with an odd id never cleans up another session" || gbad "odd session id cleaned up another session"
+tail -n 1 "$COST_ROUTING_DATA/telemetry/budget.jsonl" | jq -e '.session == "unknown"' >/dev/null && gok "and is recorded as unknown" || gbad "odd session id recorded as: $(tail -n 1 "$COST_ROUTING_DATA/telemetry/budget.jsonl")"
+o=$(dg PreToolUse zw6 builder k1); o=$(dg PostToolUse zw6 builder k1 "$AS"); old "$SD/zw6/a-ag1" 600
+COST_ROUTING_WORKER_TTL=0 dg PreToolUse zw6 grunt k2 | grep -q '"deny"' && gok "a worker limit of 0 never drops a worker" || gbad "worker limit 0 dropped a worker"
+e=$(COST_ROUTING_WORKER_TTL=0900 dg PreToolUse zw6 grunt k3 2>&1 >/dev/null)
+[ -z "$e" ] && gok "a worker limit written with a leading 0 is a plain number" || gbad "leading-0 worker limit: $e"
+o=$(dg PreToolUse zw7 builder k1); o=$(dg PostToolUse zw7 builder k1 "$AS"); old "$SD/zw7/a-ag1" 300
+[ -z "$(COST_ROUTING_WORKER_TTL=99999999999 dg PreToolUse zw7 grunt k2)" ] && gok "an absurdly long worker limit falls back to four hours" || gbad "over-long worker limit accepted"
+n201=$(awk 'BEGIN{for(i=0;i<201;i++)printf "a"}')
+COST_ROUTING_READONLY_AGENTS="$n201" editor zw8 "$n201" "a name of 201 characters, even when added by the user"
+o=$(dg PreToolUse zw9 builder "$n201")
+[ -z "$(ls "$SD/zw9")" ] && gok "a dispatch id of 201 characters is not used as a file name" || gbad "over-long id used: $(ls "$SD/zw9" | cut -c1-40)"
+o=$(dg PreToolUse zw10 builder k1)
+[ -z "$(dg PreToolUse zw10 grunt k2 ',"agent_id":"a b"')" ] && gok "an event from inside a worker is left alone, whatever its worker id looks like" || gbad "odd nested id guarded"
+COST_ROUTING_READONLY_AGENTS='-' editor zw11 '-' "the name - is not taken for a missing name"
+# If the detailed refusal cannot be built, a plain one is printed: never an allow.
+JB=$(mktemp -d); RJ=$(command -v jq)
+printf '#!/bin/sh\nif [ "$1" = "-cn" ]; then exit 1; fi\nexec "%s" "$@"\n' "$RJ" > "$JB/jq"; chmod +x "$JB/jq"
+o=$(dg PreToolUse zw12 builder k1); o=$(PATH="$JB:$PATH" dg PreToolUse zw12 grunt k2)
+echo "$o" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && gok "a refusal that cannot be built falls back to a plain refusal" || gbad "no fallback refusal: $o"
+printf 'builder: a\nbuilder: a/b\ngrunt: a\n' > "$SD/zw13.manifest"
+o=$(dg PreToolUse zw13 builder k1); o=$(PATH="$JB:$PATH" dg PreToolUse zw13 grunt k2)
+echo "$o" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && gok "and so does a manifest refusal" || gbad "no fallback manifest refusal: $o"
+rm -rf "$JB"
+
 # hooks.json must register every event the guard relies on.
 hj="$ROOT/hooks/hooks.json"
 for ev in PreToolUse PostToolUse PostToolUseFailure SubagentStop; do

@@ -53,15 +53,15 @@ DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
 PLUGIN_NAME=${COST_ROUTING_PLUGIN_NAME:-cost-routing}
 
 IN=$(cat)
-# Every field is checked inside jq, where a NUL byte, a line break or any other odd
-# character is still visible; the shell would silently drop some of them. A value
+# Every field is checked inside jq, where an escaped NUL, a line break or any other odd
+# character in a value is still visible; the shell would silently drop some of them. A value
 # that is not in its plain form is never cleaned up and compared: an id becomes
 # "no id", and an agent name becomes "!", which is on no list.
 #   ids (they become file names): letters, digits, _ and -, at most 200
 #   agent name:                   letters, digits and : . _ -, at most 200
 FIELDS=$(printf '%s' "$IN" | jq -r '
   def id: if type == "string" and test("\\A[A-Za-z0-9_-]{1,200}\\z") then . else "-" end;
-  def name: if . == null or . == "" then "-"
+  def name: if . == null or . == "" then "-" elif . == "-" then "!"
             elif type == "string" and test("\\A[A-Za-z0-9:._-]{1,200}\\z") then . else "!" end;
   def word: if type == "string" and test("\\A[A-Za-z_]{1,40}\\z") then . else "-" end;
   if type != "object" then error("not an object") else . end
@@ -115,9 +115,9 @@ if [ "$EVENT" = "SubagentStop" ]; then
   case "$AGENT" in -|!) exit 0 ;; esac
   AID=$AGENT
   lock
-  # If the launch report has not arrived yet, leave a note so that it does not recreate
-  # the marker afterwards. Notes (d-*) are never counted.
-  if [ -f "$DIR/a-$AID" ]; then rm -f "$DIR/a-$AID" 2>/dev/null; else : > "$DIR/d-$AID" 2>/dev/null; fi
+  # Always leave a note, so that a launch report arriving late, or a second time, does
+  # not record the worker again. Notes (d-*) are never counted.
+  rm -f "$DIR/a-$AID" 2>/dev/null; : > "$DIR/d-$AID" 2>/dev/null
   finish
 fi
 
@@ -172,10 +172,10 @@ if [ "$EVENT" = "PostToolUse" ]; then
   # worker arrive within moments of each other.
   NOTE=""; [ -n "$AID" ] && NOTE=$(find "$DIR/d-$AID" -maxdepth 0 -type f -mmin -2 2>/dev/null)
   if [ "$STATUS" = "async_launched" ] && [ -n "$NOTE" ]; then
-    rm -f "$DIR/$MARK" "$DIR/d-$AID" 2>/dev/null   # launched, and it already stopped
+    rm -f "$DIR/$MARK" 2>/dev/null                 # launched, and it already stopped
   elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ -f "$DIR/$MARK" ]; then
     # Still running: hold it until SubagentStop. Its age counts from now.
-    mv -f "$DIR/$MARK" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null
+    { mv -f "$DIR/$MARK" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null; } || : > "$DIR/a-$AID" 2>/dev/null
   elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ "$ISO" != w ] && ! readonly_agent; then
     # Its dispatch marker was already dropped for age (a prompt left open for a long
     # time), yet an editor has now started: record it.
@@ -211,7 +211,7 @@ lock
 # ---- the manifest ----------------------------------------------------------------------
 # One line per task, in exactly this form:
 #   worker: path [path ...]
-# The worker is a label ending in a colon (letters, digits, - _), which is what tells
+# The worker is a label ending in a colon (letters, digits, - _ . :), which is what tells
 # it apart from a path. A path is relative to the project and
 # uses only letters, digits and . _ / @ + - ; one comma after it is ignored. Blank lines
 # and lines starting with # are skipped. Any other line, an absolute path, a path with
@@ -230,7 +230,7 @@ elif [ -s "$MANIFEST" ]; then
     /^[ \t]*(#|$)/ { next }
     {
       if ($0 !~ /^[\t -~]*$/) refuse("a character that is not plain text on line " NR)
-      if ($1 !~ /^[A-Za-z][A-Za-z0-9_-]*:$/) refuse("line " NR " does not start with a worker name and a colon")
+      if ($1 !~ /^[A-Za-z][A-Za-z0-9_.:-]*:$/) refuse("line " NR " does not start with a worker name and a colon")
       if (NF < 2) refuse("line " NR " names no file")
       for (i = 2; i <= NF; i++) {
         f = $i; sub(/,$/, "", f)
@@ -262,8 +262,9 @@ elif [ -s "$MANIFEST" ]; then
   [ "$MSTATE" = ok ] && { [ -n "$MARK" ] && : > "$DIR/$MARK" 2>/dev/null; finish; }
 fi
 
-# Markers of other dispatches. Notes (d-*) and this dispatch's own marker do not count.
-INFLIGHT=$(find "$DIR" -type f ! -name 'd-*' ${MARK:+! -name "$MARK"} 2>/dev/null | wc -l | tr -d ' ')
+# Markers of other dispatches (t-*) and of started workers (a-*). Notes, this dispatch's
+# own marker and any stray file do not count.
+INFLIGHT=$(find "$DIR" -type f \( -name 't-*' -o -name 'a-*' \) ${MARK:+! -name "$MARK"} 2>/dev/null | wc -l | tr -d ' ')
 case "$INFLIGHT" in ''|*[!0-9]*) finish ;; esac
 
 if [ "$INFLIGHT" -ge 1 ] && { [ "$MSTATE" = dup ] || [ "$MSTATE" = bad ]; }; then

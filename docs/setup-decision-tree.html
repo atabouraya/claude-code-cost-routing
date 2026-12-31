@@ -329,7 +329,7 @@
       S({ t: "Is it being started by another helper?",
           x: "A helper can start helpers of its own. Those arrive under the same conversation as the helper that started them.",
           y: "A builder that starts a scout.", n: "A helper started by the main conversation.",
-          w: "The hook cannot tell a nested helper’s run apart from its parent’s, so it does not interfere.",
+          w: "A nested helper is reported under its parent’s conversation, so counting it would block the parent’s own work. The hook leaves it alone.",
           m: "hooks/dispatch-guard.sh" }, go("It is not tracked, so this check cannot protect against clashes with it.")),
       S({ t: "Is this helper able to edit your files?",
           x: "The hook does not look inside a helper. It keeps a short list of helpers known never to edit files, and treats every other helper as one that can.",
