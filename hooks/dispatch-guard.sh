@@ -53,19 +53,35 @@ DATA=${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}
 PLUGIN_NAME=${COST_ROUTING_PLUGIN_NAME:-cost-routing}
 
 IN=$(cat)
-EVENT=$(printf '%s' "$IN" | jq -r '.hook_event_name // ""' 2>/dev/null) || exit 0
-SID=$(printf '%s' "$IN" | jq -r '.session_id // ""' 2>/dev/null) || exit 0
-TUID=$(printf '%s' "$IN" | jq -r '.tool_use_id // ""' 2>/dev/null) || exit 0
-# The agent's name, exactly as given: the x keeps a trailing line break from being lost.
-TYPE=$(printf '%s' "$IN" | jq -r '((.tool_input.subagent_type? // "") | if type == "string" then . else tojson end) + "x"' 2>/dev/null) || exit 0
-TYPE=${TYPE%x}
-ISOLATION=$(printf '%s' "$IN" | jq -r '.tool_input.isolation? // ""' 2>/dev/null) || ISOLATION=""
-
-# These values become file names. Anything but a plain id is refused, so an empty or
-# crafted value can never point outside this session's own state.
-safe_id() { case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac; return 0; }
-safe_id "$SID" || exit 0
-safe_id "$TUID" || TUID=""
+# Every field is checked inside jq, where a NUL byte, a line break or any other odd
+# character is still visible; the shell would silently drop some of them. A value
+# that is not in its plain form is never cleaned up and compared: an id becomes
+# "no id", and an agent name becomes "!", which is on no list.
+#   ids (they become file names): letters, digits, _ and -, at most 200
+#   agent name:                   letters, digits and : . _ -, at most 200
+FIELDS=$(printf '%s' "$IN" | jq -r '
+  def id: if type == "string" and test("\\A[A-Za-z0-9_-]{1,200}\\z") then . else "-" end;
+  def name: if . == null or . == "" then "-"
+            elif type == "string" and test("\\A[A-Za-z0-9:._-]{1,200}\\z") then . else "!" end;
+  def word: if type == "string" and test("\\A[A-Za-z_]{1,40}\\z") then . else "-" end;
+  if type != "object" then error("not an object") else . end
+  | ((.tool_input | objects) // {}) as $ti
+  | ((.tool_response | objects) // {}) as $tr
+  | [ (.hook_event_name | word), (.session_id | id), (.tool_use_id | id),
+      ($ti.subagent_type | name),
+      (if $ti.isolation == "worktree" then "w" else "-" end),
+      (.agent_id | if . == null then "-" else (id | if . == "-" then "!" else . end) end),
+      ($tr.status | word),
+      (.tool_response | type),
+      (($tr.agentId // $tr.agent_id) | id) ]
+  | join(" ")' 2>/dev/null) || exit 0
+read -r EVENT SID TUID TYPE ISO AGENT STATUS RTYPE AID <<EOF
+$FIELDS
+EOF
+[ -n "${AID:-}" ] || exit 0                       # not the nine fields expected
+[ "$SID" = "-" ] && exit 0
+[ "$TUID" = "-" ] && TUID=""
+[ "$AID" = "-" ] && AID=""
 # A dispatch's marker is t-<tool use id>, so it can never be taken for a worker's
 # marker (a-<id>) or a stop note (d-<id>).
 MARK=""; [ -n "$TUID" ] && MARK="t-$TUID"
@@ -96,8 +112,8 @@ finish() { [ "$GOT" = 1 ] && rm -f "$LOCK" 2>/dev/null; exit 0; }
 # A worker finished. Checked before the nested test below, because this event carries
 # the id of the worker that stopped.
 if [ "$EVENT" = "SubagentStop" ]; then
-  AID=$(printf '%s' "$IN" | jq -r '.agent_id // ""' 2>/dev/null) || exit 0
-  safe_id "$AID" || exit 0
+  case "$AGENT" in -|!) exit 0 ;; esac
+  AID=$AGENT
   lock
   # If the launch report has not arrived yet, leave a note so that it does not recreate
   # the marker afterwards. Notes (d-*) are never counted.
@@ -107,8 +123,7 @@ fi
 
 # A nested dispatch from inside a worker carries the parent's session id, so its
 # marker would be counted against the parent's run. Out of scope; fail open.
-NESTED=$(printf '%s' "$IN" | jq -r '.agent_id // empty' 2>/dev/null) || exit 0
-[ -n "$NESTED" ] && exit 0
+[ "$AGENT" != "-" ] && exit 0
 
 # Drop markers left behind by dispatches that never reported back. A limit under one
 # limit is rounded up to whole minutes, because that is what `find` can test.
@@ -118,12 +133,40 @@ mins() { echo $(( ($1 + 59) / 60 )); }
 [ "$TTL" -gt 0 ] && find "$DIR" -type f ! -name 'a-*' ${MARK:+! -name "$MARK"} -mmin +"$(mins "$TTL")" -delete 2>/dev/null
 [ "$WORKER_TTL" -gt 0 ] && find "$DIR" -type f -name 'a-*' -mmin +"$(mins "$WORKER_TTL")" -delete 2>/dev/null
 
+# ---- can this agent edit? ------------------------------------------------------------
+# The guard does not read agent definitions. An agent is READ-ONLY, and let through,
+# only when its name is on a list; every other agent counts as an editor. On the list:
+#   - this plugin's scout, architect, oracle and digest, by bare name or as
+#     <plugin>:<name> (digest writes only its own digest file);
+#   - the built-in Explore and Plan agents;
+#   - names you add, in COST_ROUTING_READONLY_AGENTS or in the file
+#     <data dir>/readonly-agents: separated by commas, spaces or line breaks, with
+#     anything after a # ignored. Write a plugin's agent as <plugin>:<name>. A file
+#     larger than 64 KB is not read at all.
+# Names are compared whole, without regard to case. A name with anything but letters,
+# digits and : . _ - in it is never on the list.
+[ "$TYPE" = "-" ] && TYPE=general-purpose   # no type given: Claude Code uses the general-purpose agent
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+NL='
+'
+readonly_agent() {
+  local lt n added file size
+  case "$TYPE" in *[!A-Za-z0-9:._-]*) return 1 ;; esac       # "!" and anything else odd
+  lt=$(lower "$TYPE"); n=$lt
+  case "$lt" in "$(lower "$PLUGIN_NAME")":*) n=${lt#*:} ;; esac
+  case "$n" in scout|architect|oracle|digest|explore|plan) return 0 ;; esac
+  file="$DATA/readonly-agents"; size=""
+  [ -f "$file" ] && size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
+  case "$size" in ''|*[!0-9]*) size=999999 ;; esac
+  added=$( { printf '%s\n' "${COST_ROUTING_READONLY_AGENTS:-}"
+             [ -f "$file" ] && [ "$size" -le 65536 ] && cat "$file" 2>/dev/null
+             :; } | tr '\r\000' '\n\n' | sed 's/#.*//' | tr ', \t' '\n\n\n' | tr 'A-Z' 'a-z' ) || added=""
+  case "$NL$added$NL" in *"$NL$lt$NL"*) return 0 ;; esac
+  return 1
+}
+
 if [ "$EVENT" = "PostToolUse" ]; then
   [ -n "$TUID" ] || exit 0
-  STATUS=$(printf '%s' "$IN" | jq -r '.tool_response.status? // ""' 2>/dev/null) || STATUS=""
-  RTYPE=$(printf '%s' "$IN" | jq -r '.tool_response | type' 2>/dev/null) || RTYPE=""
-  AID=$(printf '%s' "$IN" | jq -r '(.tool_response.agentId? // .tool_response.agent_id? // "") | tostring' 2>/dev/null) || AID=""
-  safe_id "$AID" || AID=""
   lock
   # A stop note counts only while it is fresh: the stop and the launch report of one
   # worker arrive within moments of each other.
@@ -133,6 +176,10 @@ if [ "$EVENT" = "PostToolUse" ]; then
   elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ -f "$DIR/$MARK" ]; then
     # Still running: hold it until SubagentStop. Its age counts from now.
     mv -f "$DIR/$MARK" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null
+  elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ "$ISO" != w ] && ! readonly_agent; then
+    # Its dispatch marker was already dropped for age (a prompt left open for a long
+    # time), yet an editor has now started: record it.
+    : > "$DIR/a-$AID" 2>/dev/null
   elif [ "$STATUS" = "completed" ] || [ "$RTYPE" = "null" ]; then
     rm -f "$DIR/$MARK" 2>/dev/null                 # it ran to the end in the foreground
     [ -n "$AID" ] && rm -f "$DIR/d-$AID" 2>/dev/null
@@ -150,35 +197,12 @@ if [ "$EVENT" != "PreToolUse" ]; then          # PostToolUseFailure and anything
 fi
 
 # A worker given its own worktree edits its own copy of the files.
-[ "$ISOLATION" = "worktree" ] && exit 0
+[ "$ISO" = w ] && exit 0
+readonly_agent && exit 0
+SHOWN=$TYPE; [ "$TYPE" = "!" ] && SHOWN="an agent whose name is not a plain name"
 
-# ---- PreToolUse: can this agent edit? ------------------------------------------------
-# The guard does not read agent definitions. An agent is READ-ONLY, and let through,
-# only when its name is on a list; every other agent counts as an editor. On the list:
-#   - this plugin's scout, architect, oracle and digest, by bare name or as
-#     <plugin>:<name> (digest writes only its own digest file);
-#   - the built-in Explore and Plan agents;
-#   - names you add, in COST_ROUTING_READONLY_AGENTS or in the file
-#     <data dir>/readonly-agents: separated by commas, spaces or line breaks, with
-#     anything after a # ignored. Write a plugin's agent as <plugin>:<name>.
-# Names are compared whole, without regard to case. A name with anything but letters,
-# digits and : . _ - in it is never on the list.
-[ -z "$TYPE" ] && TYPE=general-purpose   # no type given: Claude Code uses the general-purpose agent
-lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
-case "$TYPE" in
-  *[!A-Za-z0-9:._-]*) ;;                               # not a plain name: an editor
-  *)
-    LT=$(lower "$TYPE"); N=$LT
-    case "$LT" in "$(lower "$PLUGIN_NAME")":*) N=${LT#*:} ;; esac
-    case "$N" in scout|architect|oracle|digest|explore|plan) exit 0 ;; esac
-    NL='
-'
-    ADDED=$( { printf '%s\n' "${COST_ROUTING_READONLY_AGENTS:-}"
-               [ -f "$DATA/readonly-agents" ] && head -c 65536 "$DATA/readonly-agents" 2>/dev/null
-               :; } | tr -d '\r' | sed 's/#.*//' | tr ', \t' '\n\n\n' | tr 'A-Z' 'a-z' ) || ADDED=""
-    case "$NL$ADDED$NL" in *"$NL$LT$NL"*) exit 0 ;; esac
-    ;;
-esac
+# Printed if the full refusal cannot be built, so that a failure there is never an allow.
+PLAIN_DENY='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"One writer at a time: a worker that can edit is already in flight. Wait for it to return, or record file ownership in a manifest first."}}'
 
 # A dispatch with no usable id cannot hold a slot of its own, but it is still refused
 # below when another editor is in flight.
@@ -233,7 +257,7 @@ elif [ -s "$MANIFEST" ]; then
       print "ok"
     }' "$MANIFEST" 2>/dev/null) || MOUT="bad it could not be read"
   [ -n "$MOUT" ] || MOUT="bad it could not be read"
-  MSTATE=${MOUT%% *}; MWHY=${MOUT#* }
+  MSTATE=${MOUT%% *}; MWHY=${MOUT#* }; MWHY=${MWHY:0:300}
   case "$MSTATE" in ok|dup|bad|absent) ;; *) MSTATE=bad; MWHY="it could not be read" ;; esac
   [ "$MSTATE" = ok ] && { [ -n "$MARK" ] && : > "$DIR/$MARK" 2>/dev/null; finish; }
 fi
@@ -245,18 +269,18 @@ case "$INFLIGHT" in ''|*[!0-9]*) finish ;; esac
 if [ "$INFLIGHT" -ge 1 ] && { [ "$MSTATE" = dup ] || [ "$MSTATE" = bad ]; }; then
   if [ "$MSTATE" = dup ]; then WHY="it gives the same file or folder to more than one worker ($MWHY)"
   else WHY="it is not in the exact form the guard reads ($MWHY). Write one line per task: the worker name and a colon, then files or folders as paths relative to the project, separated by spaces, for example \"builder: src/api lib/util.ts\""; fi
-  jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg w "$WHY" \
+  jq -cn --arg a "$SHOWN" --arg m "$MANIFEST" --arg w "$WHY" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
-      permissionDecisionReason:("One writer at a time: the ownership manifest does not settle who edits what, because " + $w + ". Dispatching " + $a + " alongside a running editor risks a lost edit. Give each file to exactly one line in " + $m + " (merge the tasks, or sequence them), then dispatch again.")}}'
+      permissionDecisionReason:("One writer at a time: the ownership manifest does not settle who edits what, because " + $w + ". Dispatching " + $a + " alongside a running editor risks a lost edit. Give each file to exactly one line in " + $m + " (merge the tasks, or sequence them), then dispatch again.")}}' 2>/dev/null || printf '%s\n' "$PLAIN_DENY"
   finish
 fi
 
 if [ "$INFLIGHT" -ge 1 ]; then
-  jq -cn --arg a "$TYPE" --arg m "$MANIFEST" --arg r "$DATA/readonly-agents" \
+  jq -cn --arg a "$SHOWN" --arg m "$MANIFEST" --arg r "$DATA/readonly-agents" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",
       permissionDecision:"deny",
-      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (worker name and a colon, then the files or folders it owns, as paths relative to the project, for example \"builder: src/api lib/util.ts\") to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Agents on the read-only list (scout, architect, oracle, digest, Explore, Plan) are never blocked, so fan those out freely. If " + $a + " never edits files, add its name to COST_ROUTING_READONLY_AGENTS or to " + $r + ".")}}'
+      permissionDecisionReason:("One writer at a time: a worker that can Edit or Write is already in flight, and dispatching " + $a + " alongside it risks two agents editing the same file — a lost edit, with no error anywhere (the one-writer rule). Either wait for the first to return, or decide file ownership first and record it: write one line per task (worker name and a colon, then the files or folders it owns, as paths relative to the project, for example \"builder: src/api lib/util.ts\") to " + $m + " and dispatch again. The `orchestrate` skill produces exactly that table. Agents on the read-only list (scout, architect, oracle, digest, Explore, Plan) are never blocked, so fan those out freely. If " + $a + " never edits files, add its name to COST_ROUTING_READONLY_AGENTS or to " + $r + ".")}}' 2>/dev/null || printf '%s\n' "$PLAIN_DENY"
   finish
 fi
 

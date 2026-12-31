@@ -69,7 +69,7 @@ o=$(dg PreToolUse xb builder q1); o=$(dg PreToolUse xb grunt q2)
 echo "$o" | grep -q '"deny"' && { echo "  ok   the opt-out did not weaken the real rule"; pass=$((pass+1)); } || { echo "  FAIL guard no longer blocks two editors: $o"; fail=$((fail+1)); }
 
 # Installed as a plugin, a worker is dispatched as <plugin>:<name>. The guard must
-# resolve that to the plugin's own agents directory, and fail open on another plugin's.
+# know its own workers by that name, and count another plugin's agents as editors.
 o=$(dg PreToolUse xc cost-routing:builder r1); o=$(dg PreToolUse xc cost-routing:grunt r2)
 echo "$o" | grep -q '"deny"' && { echo "  ok   plugin-prefixed writers are recognised"; pass=$((pass+1)); } || { echo "  FAIL plugin-prefixed writer not recognised: $o"; fail=$((fail+1)); }
 o=$(dg PreToolUse xd cost-routing:scout s1); o=$(dg PreToolUse xd cost-routing:scout s2)
@@ -416,6 +416,53 @@ o=$(dg PostToolUse zr8 builder k1 ',"tool_response":{"status":"async_launched","
 o=$(dg PreToolUse zr9 builder k1); old "$SD/zr9/t-k1" 40
 [ -z "$(COST_ROUTING_DISPATCH_TTL=99999999999 dg PreToolUse zr9 grunt k2)" ] && gok "an absurdly long limit falls back to the default" || gbad "over-long limit accepted"
 
+# Found by the seventh review.
+ntype2() { printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"%s","tool_input":{"subagent_type":"%s"}}' "$1" "$3" "$2" | "$H/dispatch-guard.sh"; }
+o=$(dg PreToolUse zv1 builder t1)
+ntype2 zv1 'sc\u0000out' t2 | grep -q '"deny"' && gok "editor: a listed name with a NUL byte inside" || gbad "NUL inside a name was dropped"
+ntype2 zv1 '\u0000Explore' t3 | grep -q '"deny"' && gok "editor: a listed name after a NUL byte" || gbad "leading NUL was dropped"
+long=$(awk 'BEGIN{for(i=0;i<1200000;i++)printf "a"}')
+o=$(printf '{"hook_event_name":"PreToolUse","session_id":"zv1","tool_name":"Agent","tool_use_id":"t4","tool_input":{"subagent_type":"%s"}}' "$long" | "$H/dispatch-guard.sh" 2>&1)
+echo "$o" | grep -q '"deny"' && ! echo "$o" | grep -q 'too long' && gok "a second editor with a huge name is still refused" || gbad "huge name: $(echo "$o" | cut -c1-200)"
+[ "$(echo "$o" | wc -c)" -lt 5000 ] && gok "and the refusal does not repeat the name" || gbad "refusal carries the huge name"
+unset long
+printf 'builder: /%s\ngrunt: b\n' "$(awk 'BEGIN{for(i=0;i<1200000;i++)printf "a"}')" > "$SD/zv2.manifest"
+o=$(dg PreToolUse zv2 builder t1); o=$(dg PreToolUse zv2 grunt t2 2>&1)
+echo "$o" | grep -q '"deny"' && [ "$(echo "$o" | wc -c)" -lt 5000 ] && gok "a manifest with a huge path is refused, briefly" || gbad "huge manifest path: $(echo "$o" | cut -c1-200)"
+rm -f "$SD/zv2.manifest"
+{ printf '#'; awk 'BEGIN{for(i=0;i<65527;i++)printf "x"}'; printf '\nbuilder-reviewer\n'; } > "$COST_ROUTING_DATA/readonly-agents"
+editor zv3 builder "a list file over the size limit is not read, so no entry is cut short"
+printf 'my\rbuilder\n' > "$COST_ROUTING_DATA/readonly-agents"; editor zv4 mybuilder "two words around a carriage return are not joined"
+printf 'bui\000lder\n' > "$COST_ROUTING_DATA/readonly-agents"; editor zv5 builder "two words around a NUL byte are not joined"
+printf 'taba\ttabb\n' > "$COST_ROUTING_DATA/readonly-agents"; reader zv6 tabb "names separated by a tab"
+rm -f "$COST_ROUTING_DATA/readonly-agents"
+o=$(dg PreToolUse zv7 builder w1); old "$SD/zv7/t-w1" 32; o=$(dg PreToolUse zv7 scout r1)
+o=$(dg PostToolUse zv7 builder w1 ',"tool_response":{"status":"async_launched","agentId":"wk"}')
+[ -f "$SD/zv7/a-wk" ] && gok "a late launch is recorded even after its marker was dropped" || gbad "late launch lost after another event"
+o=$(dg PostToolUse zv7 scout r9 ',"tool_response":{"status":"async_launched","agentId":"ws"}')
+[ ! -e "$SD/zv7/a-ws" ] && gok "a read-only launch is never recorded" || gbad "read-only launch took a slot"
+o=$(printf '{"hook_event_name":"PostToolUse","session_id":"zv7","tool_name":"Agent","tool_use_id":"r8","tool_input":{"subagent_type":"builder","isolation":"worktree"},"tool_response":{"status":"async_launched","agentId":"wi"}}' | "$H/dispatch-guard.sh")
+[ ! -e "$SD/zv7/a-wi" ] && gok "a late launch in its own worktree is not recorded" || gbad "worktree launch took a slot"
+o=$(dg PreToolUse zv8 builder w1)
+dg PreToolUse zv8 grunt 'w1\n' | grep -q '"deny"' && gok "a dispatch id with a line break is not taken for another dispatch" || gbad "id with a line break collapsed"
+dg PreToolUse zv8 grunt 'w\u00001' | grep -q '"deny"' && gok "a dispatch id with a NUL byte is not taken for another dispatch" || gbad "id with a NUL collapsed"
+o=$(dg PreToolUse zv9 builder w1)
+o=$(printf '{"hook_event_name":"PreToolUse","session_id":"zv9","tool_name":"Agent","tool_use_id":"w2","tool_input":{"subagent_type":"grunt","isolation":"worktree\\n"}}' | "$H/dispatch-guard.sh")
+echo "$o" | grep -q '"deny"' && gok "only the exact word worktree exempts a dispatch" || gbad "worktree with a line break exempted"
+o=$(printf '{"hook_event_name":"PreToolUse","session_id":"zv9","tool_name":"Agent","tool_use_id":"w3","tool_input":{"subagent_type":"grunt","isolation":"sandbox"}}' | "$H/dispatch-guard.sh")
+echo "$o" | grep -q '"deny"' && gok "another isolation value does not exempt a dispatch" || gbad "other isolation exempted"
+o=$(dg PreToolUse zv10 builder k1); : > "$SD/zv10/d-w8"; old "$SD/zv10/d-w8" 3
+o=$(dg PostToolUse zv10 builder k1 ',"tool_response":{"status":"async_launched","agentId":"w8"}')
+[ -f "$SD/zv10/a-w8" ] && gok "a stop note three minutes old is not honoured" || gbad "three-minute-old stop note freed the slot"
+o=$(dg PreToolUse zv11 builder k1); o=$(dg PostToolUse zv11 builder k1 ',"tool_response":{"status":"async_launched","agentId":"w1"}'); old "$SD/zv11/a-w1" 300
+COST_ROUTING_WORKER_TTL=abc dg PreToolUse zv11 grunt k2 >/dev/null 2>"$SD/zv11.err"
+[ ! -s "$SD/zv11.err" ] && [ ! -e "$SD/zv11/a-w1" ] && gok "a worker limit that is not a number falls back to four hours" || gbad "bad worker limit: $(cat "$SD/zv11.err")"
+rm -f "$SD/zv11.err"
+COST_ROUTING_PLUGIN_NAME=acme reader zv12 Acme:scout "the plugin prefix follows COST_ROUTING_PLUGIN_NAME"
+COST_ROUTING_PLUGIN_NAME=acme editor zv13 cost-routing:scout "and the default prefix then no longer counts"
+m_denies zv14 'builder: src/a.ts\ngrunt: src\n' "a file, then the folder it is in"
+m_denies zv15 'builder: src/.\ngrunt: src/a.ts\n' "a folder written with a trailing /."
+
 # hooks.json must register every event the guard relies on.
 hj="$ROOT/hooks/hooks.json"
 for ev in PreToolUse PostToolUse PostToolUseFailure SubagentStop; do
@@ -445,6 +492,11 @@ urow a -100 > "$LD/t3c.jsonl"
 [ "$(fin f3c "$LD/t3c.jsonl")" = 5 ] && gok "a negative token count counts as 0" || gbad "negative token count was used"
 { urow a 150000; i=0; while [ $i -lt 401 ]; do echo '{"type":"note"}'; i=$((i+1)); done; } > "$LD/t3d.jsonl"
 [ "$(fin f3d "$LD/t3d.jsonl")" = 150005 ] && gok "final context is found even 400 lines from the end" || gbad "usage far from the end was missed"
+printf '%s\n' '{"message":{"usage":{"input_tokens":2000000000000}}}' > "$LD/t3e.jsonl"
+[ "$(fin f3e "$LD/t3e.jsonl")" = 0 ] && gok "an absurd token count counts as 0 in the ledger" || gbad "absurd count used in the ledger"
+urow a 7 > "$LD/t3f.jsonl"
+printf '{"session_id":"f3f","cwd":"/some/where","transcript_path":"%s"}' "$LD/t3f.jsonl" | COST_ROUTING_DATA="$LD" "$H/session-ledger.sh"
+tail -n 1 "$LD/telemetry/budget.jsonl" | jq -e --argjson n "$(wc -c < "$LD/t3f.jsonl" | tr -d ' ')" '.session == "f3f" and .cwd == "/some/where" and .transcript_bytes == $n and .event == "session_end"' >/dev/null && gok "the ledger line carries the session, folder and transcript size" || gbad "ledger line: $(tail -n 1 "$LD/telemetry/budget.jsonl")"
 { urow a 150000; for k in $(seq 1 90); do echo '{"type":"note"}'; done; } > "$LD/t4.jsonl"
 [ "$(fin f4 "$LD/t4.jsonl")" = 150005 ] && gok "final context is found behind 90 trailing lines" || gbad "trailing lines hid the final context"
 [ "$(fin f5 "$LD/missing.jsonl")" = 0 ] && gok "a missing transcript records 0" || gbad "missing transcript"
@@ -802,6 +854,12 @@ echo "$out" | grep -qE '^2026-01-01T00:00:00Z +1234 +4K +/w$' && echo "$out" | g
 mkdir -p "$TD/cfg2/projects/-Users-bob-"; row e1 0 500 0 > "$TD/cfg2/projects/-Users-bob-/aaaa.jsonl"
 out=$(CLAUDE_CONFIG_DIR="$TD/cfg2" "$U" 2>&1)
 echo "$out" | grep -qE '^500 +-Users-bob- +1 ' && ! echo "$out" | grep -qi 'division' && ok "a project whose short name is empty keeps its full name" || bad "empty short name: $out"
+{ printf '%s\n' '{"message":{"id":5,"usage":{"cache_read_input_tokens":5000}}}'; printf '%s\n' '{"message":{"id":5,"usage":{"cache_read_input_tokens":5000}}}'; } > "$TD/numid.jsonl"
+"$U" --file "$TD/numid.jsonl" 2>&1 | grep -qE '^requests +: 1$' && ok "a response whose id is a number is still counted once" || bad "numeric id counted twice"
+printf '%s\n' '{"ts":"2026-01-03T00:00:00Z","event":"session_end","final_context":1,"transcript_bytes":1,"cwd":"/a\u001b[31mb"}' > "$TD/led/telemetry/budget.jsonl"
+COST_ROUTING_DATA="$TD/led" "$U" --ledger 2>&1 | grep -q "$(printf '\033')" && bad "the ledger table printed a control character" || ok "control characters in a folder name are not printed"
+out=$(LC_ALL=de_DE.UTF-8 "$U" --file "$TD/twenty.jsonl" 2>&1)
+echo "$out" | grep -qi 'invalid' && bad "a comma-decimal locale broke the numbers: $out" || ok "a comma-decimal locale does not break the numbers"
 # The listing: OUT% is the main session's output over the main session's tokens.
 mkdir -p "$TD/cfg/projects/-Users-someone-proj/aaaa/subagents"
 row p1 0 900 100 > "$TD/cfg/projects/-Users-someone-proj/aaaa.jsonl"
