@@ -176,7 +176,7 @@ It is on the path inside Claude's own shell, not in your terminal. Ask Claude to
 
 ## Where data goes
 
-Everything the plugin writes lives under one directory:
+Everything the hooks write lives under one directory:
 `$CLAUDE_CONFIG_DIR/cost-routing` (by default `~/.claude/cost-routing`). Set
 `COST_ROUTING_DATA` to move it.
 
