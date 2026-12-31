@@ -182,7 +182,7 @@ Everything the plugin writes lives under one directory:
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes-v2.tsv` | One line per shell command Claude runs, except navigation, very short ones, and ones that mention `.claude/scripts/` or `ctx-usage`: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`, the separators `;` `\|` `&`, and `_` for any other command. The command text, its arguments and its flags are not stored. Trimmed at 20,000 lines |
+| `telemetry/shapes-v2.tsv` | One line per shell command Claude runs, except navigation and other trivial commands (`cd`, `ls`, `echo`, `date` and the like), very short ones, and ones that mention `.claude/scripts/` or `ctx-usage`: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`, the separators `;` `\|` `&`, and `_` for any other command. The command text, its arguments and its flags are not stored; an argument shows up only if it is itself one of the listed words. Trimmed at 20,000 lines |
 | `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
@@ -235,9 +235,9 @@ Everything the plugin writes lives under one directory:
   message is not counted again. A dispatch whose permission prompt you decline keeps its
   slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`). A background worker that is
   killed without reporting that it stopped keeps its slot for up to 4 hours
-  (`COST_ROUTING_WORKER_TTL`), as does one whose launch report the guard does not
-  recognise, and a worker that really runs longer than that stops
-  being counted. To clear a slot by hand, delete the session's folder under
+  (`COST_ROUTING_WORKER_TTL`), and a worker that really runs longer than that stops
+  being counted. A worker whose launch report the guard does not recognise, and a
+  foreground worker, are counted for 30 minutes at most. To clear a slot by hand, delete the session's folder under
   `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.

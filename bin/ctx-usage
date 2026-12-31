@@ -10,6 +10,9 @@
 #   ctx-usage --ledger        recent entries from the budget ledger
 #   ctx-usage --shapes [n]    command shapes by repeat count — what to script next
 set -uo pipefail
+# Numbers are printed with a point, whatever the locale, so that awk and printf agree.
+export LC_NUMERIC=C
+[ -n "${LC_ALL:-}" ] && export LC_ALL=C
 
 CONFIG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 DATA="${COST_ROUTING_DATA:-$CONFIG/cost-routing}"
@@ -23,7 +26,7 @@ SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes-v2.tsv}"
 # A count that is not a sensible number (text, negative, absurdly large) counts as 0.
 USAGE_JQ='def n: if type == "number" and . >= 0 and . < 1e12 then floor else 0 end; fromjson? | select(type == "object") | select((.message | type) == "object") | select((.message.usage | type) == "object")
   | .message.usage as $u
-  | [ ((.message.id // .uuid // "") | if type == "string" then . else "" end),
+  | [ ((.message.id // .uuid // "") | if type == "string" then . elif type == "number" then tostring else "" end),
       ($u.input_tokens | n), ($u.cache_creation_input_tokens | n), ($u.cache_read_input_tokens | n), ($u.output_tokens | n) ]
   | select((.[1] + .[2] + .[3] + .[4]) > 0) | @tsv'
 DEDUPE_AWK='BEGIN{FS="\t"}
@@ -65,7 +68,7 @@ if [ "${1:-}" = "--ledger" ]; then
   echo "=== budget ledger (last 25) ==="
   tail -n 25 "$LEDGER" | jq -Rr 'fromjson? | select(type == "object" and .event == "session_end")
      | def num: if type == "number" then . else 0 end;
-       [(.ts|tostring), (.final_context|num|floor|tostring), ((.transcript_bytes|num)/1024|floor|tostring) + "K", (.cwd//""|tostring)] | @tsv' \
+       [(.ts|tostring), (.final_context|num|floor|tostring), ((.transcript_bytes|num)/1024|floor|tostring) + "K", (.cwd//""|tostring|gsub("[\u0001-\u001f\u007f]"; "?"))] | @tsv' \
     | awk -F'\t' 'BEGIN { printf "%-21s %14s %11s  %s\n", "ENDED", "FINAL_CONTEXT", "TRANSCRIPT", "FOLDER" }
                   { printf "%-21s %14s %11s  %s\n", $1, $2, $3, $4 }'
   exit 0
