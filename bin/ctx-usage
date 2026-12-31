@@ -5,34 +5,37 @@
 # shell: reading its output costs a few hundred tokens, not a transcript.
 #
 #   ctx-usage                 top 15 sessions across all projects, by total tokens
-#   ctx-usage <project-sub>   sessions for projects matching a substring
+#   ctx-usage <project-sub>   top 15 sessions of projects matching a substring
 #   ctx-usage --file <path>   one transcript, with a growth curve
 #   ctx-usage --ledger        recent entries from the budget ledger
 #   ctx-usage --shapes [n]    command shapes by repeat count — what to script next
 set -uo pipefail
+# Numbers are printed with a point, whatever the locale, so that awk and printf agree.
+export LC_NUMERIC=C
+[ -n "${LC_ALL:-}" ] && export LC_ALL=C
 
 CONFIG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 DATA="${COST_ROUTING_DATA:-$CONFIG/cost-routing}"
 PROJECTS="$CONFIG/projects"
 LEDGER="$DATA/telemetry/budget.jsonl"
-SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes.tsv}"
+SHAPES="${COST_ROUTING_SHAPE_LOG:-$DATA/telemetry/shapes-v2.tsv}"
 
 # Claude Code writes several transcript lines for one response, each repeating the same
 # usage. Every response is therefore counted once, by its message id (the last line for
 # an id wins, since that is the complete one).
-USAGE_JQ='select(.message.usage != null)
-  | [ (.message.id // .uuid // ""),
-      (.message.usage.input_tokens // 0),
-      (.message.usage.cache_creation_input_tokens // 0),
-      (.message.usage.cache_read_input_tokens // 0),
-      (.message.usage.output_tokens // 0) ] | @tsv'
+# A count that is not a sensible number (text, negative, absurdly large) counts as 0.
+USAGE_JQ='def n: if type == "number" and . >= 0 and . < 1e12 then floor else 0 end; fromjson? | select(type == "object") | select((.message | type) == "object") | select((.message.usage | type) == "object")
+  | .message.usage as $u
+  | [ ((.message.id // .uuid // "") | if type == "string" then . elif type == "number" then tostring else "" end),
+      ($u.input_tokens | n), ($u.cache_creation_input_tokens | n), ($u.cache_read_input_tokens | n), ($u.output_tokens | n) ]
+  | select((.[1] + .[2] + .[3] + .[4]) > 0) | @tsv'
 DEDUPE_AWK='BEGIN{FS="\t"}
-  { id=$1; if (id=="") id="row" NR
+  { id=$1; if (id=="") id="r" NR; else id="i" id
     if (!(id in seen)) { order[++n]=id; seen[id]=1 }
     a[id]=$2; b[id]=$3; c[id]=$4; d[id]=$5 }'
 
 acct() { # $@ = transcript paths -> tsv: reqs cr cw in out peak avg
-  jq -r "$USAGE_JQ" "$@" 2>/dev/null \
+  jq -Rr "$USAGE_JQ" "$@" 2>/dev/null \
   | awk "$DEDUPE_AWK"'
     END{ for (k=1;k<=n;k++) { id=order[k]; r++; i+=a[id]; cw+=b[id]; cr+=c[id]; o+=d[id]
                                x=a[id]+b[id]+c[id]; s+=x; if (x>p) p=x }
@@ -45,44 +48,56 @@ workers_total() { # $1 = session transcript -> "<files> <tokens>"
   [ -d "$dir" ] || { echo "0 0"; return; }
   files=$(find "$dir" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')
   [ "$files" -gt 0 ] 2>/dev/null || { echo "0 0"; return; }
-  res=$(find "$dir" -name '*.jsonl' -print0 2>/dev/null | xargs -0 jq -r "$USAGE_JQ" 2>/dev/null \
+  # One jq per file: a transcript that ends mid-line must not swallow the next file's
+  # first line.
+  res=$(find "$dir" -name '*.jsonl' -print0 2>/dev/null \
+        | while IFS= read -r -d '' wf; do jq -Rr "$USAGE_JQ" "$wf" 2>/dev/null; done \
         | awk "$DEDUPE_AWK"' END{ for (k=1;k<=n;k++) { id=order[k]; t+=a[id]+b[id]+c[id]+d[id] } printf "%d", t }')
   echo "$files ${res:-0}"
 }
 
-human() { awk '{ if($1>=1e9) printf "%.2fB", $1/1e9;
-                 else if($1>=1e6) printf "%.0fM", $1/1e6;
+pct() { awk -v a="$1" -v b="$2" -v d="$3" 'BEGIN{ printf "%." d "f", (b > 0 ? 100 * a / b : 0) }'; }
+
+human() { awk '{ if($1>=999500000) printf "%.2fB", $1/1e9;
+                 else if($1>=999500) printf "%.0fM", $1/1e6;
                  else if($1>=1e3) printf "%.0fK", $1/1e3;
                  else printf "%d", $1 }' <<< "$1"; }
 
 if [ "${1:-}" = "--ledger" ]; then
   [ -f "$LEDGER" ] || { echo "no ledger yet: $LEDGER"; exit 0; }
   echo "=== budget ledger (last 25) ==="
-  tail -n 25 "$LEDGER" | jq -r 'select(.event == "session_end")
-     | [.ts, (.final_context//0|tostring), ((.transcript_bytes//0)/1024|floor|tostring) + "K", (.cwd//"")] | @tsv' \
-    | { printf 'ENDED\tFINAL_CONTEXT\tTRANSCRIPT\tFOLDER\n'; cat; } | column -t -s$'\t'
+  tail -n 25 "$LEDGER" | jq -Rr 'fromjson? | select(type == "object" and .event == "session_end")
+     | def num: if type == "number" then . else 0 end;
+       [(.ts|tostring), (.final_context|num|floor|tostring), ((.transcript_bytes|num)/1024|floor|tostring) + "K", (.cwd//""|tostring|gsub("[\u0001-\u001f\u007f]"; "?"))] | @tsv' \
+    | awk -F'\t' 'BEGIN { printf "%-21s %14s %11s  %s\n", "ENDED", "FINAL_CONTEXT", "TRANSCRIPT", "FOLDER" }
+                  { printf "%-21s %14s %11s  %s\n", $1, $2, $3, $4 }'
   exit 0
 fi
 
 if [ "${1:-}" = "--shapes" ]; then
   [ -f "$SHAPES" ] || { echo "no shape ledger yet: $SHAPES"; exit 0; }
   N="${2:-15}"
+  case "$N" in ''|*[!0-9]*|0) N=15 ;; esac
+  [ "${#N}" -gt 6 ] && N=15
   AT=${COST_ROUTING_SHAPE_AT:-3}
+  case "$AT" in ''|*[!0-9]*) AT=3 ;; esac
+  [ "${#AT}" -gt 9 ] && AT=3
   runs=$(wc -l < "$SHAPES" | tr -d ' ')
-  distinct=$(cut -f3 "$SHAPES" | sort -u | wc -l | tr -d ' ')
+  distinct=$(cut -f2 "$SHAPES" | sort -u | wc -l | tr -d ' ')
   echo "=== command shapes by repeat count (top $N of $distinct distinct, $runs runs) ==="
-  printf "%7s  %-6s  %s\n" "RUNS" "FIRST" "SHAPE"
-  awk -F'\t' '{ c[$3]++; if (!($3 in f)) f[$3]=$1 }
-              END { for (s in c) printf "%d\t%s\t%s\n", c[s], substr(f[s],6,5), s }' "$SHAPES" \
+  printf "%7s  %-6s  %-12s  %s\n" "RUNS" "FIRST" "FINGERPRINT" "COMMANDS"
+  awk -F'\t' 'NF >= 3 { c[$2]++; if (!($2 in f)) { f[$2]=$1; l[$2]=$3 } }
+              END { for (h in c) printf "%d\t%s\t%s\t%s\n", c[h], substr(f[h],6,5), h, l[h] }' "$SHAPES" \
     | sort -rn | head -n "$N" \
-    | while IFS=$'\t' read -r n first shape; do
+    | while IFS=$'\t' read -r n first hash label; do
         mark=" "; [ "$n" -ge "$AT" ] && mark="*"
-        printf "%7s%s %-6s  %s\n" "$n" "$mark" "$first" "$(printf '%s' "$shape" | cut -c1-92)"
+        printf "%7s%s %-6s  %-12s  %s\n" "$n" "$mark" "$first" "$hash" "$(printf '%s' "$label" | cut -c1-80)"
       done
   echo
   echo "* = past the note threshold ($AT). A shape that keeps climbing and is pure plumbing"
-  echo "belongs in the project's .claude/scripts/ — see the script-first rule. Values, paths and"
-  echo "numbers are stripped, so one line here is every run of that command, whatever its args."
+  echo "belongs in the project's .claude/scripts/ — see the script-first rule. Only command"
+  echo "names from a fixed list are stored (_ stands for any other), so one line here is"
+  echo "every run of that command with the same flags, whatever its arguments."
   exit 0
 fi
 
@@ -96,10 +111,10 @@ if [ "${1:-}" = "--file" ]; then
   read -r wfiles wtok <<< "$(workers_total "$F")"
   echo "transcript : $F"
   echo "requests   : $reqs"
-  echo "cache_read : $(human $cr)   ($(awk -v a=$cr -v b=$tot 'BEGIN{printf "%.1f", 100*a/b}')% of all tokens)"
+  echo "cache_read : $(human $cr)   ($(pct $cr $tot 1)% of all tokens)"
   echo "cache_write: $(human $cw)"
   echo "input      : $(human $inp)"
-  echo "output     : $(human $out)   ($(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')%)"
+  echo "output     : $(human $out)   ($(pct $out $tot 2)%)"
   echo "this session: $(human $tot)"
   echo "workers    : $(human $wtok)   ($wfiles worker transcripts)"
   echo "TOTAL      : $(human $((tot+wtok)))"
@@ -107,7 +122,7 @@ if [ "${1:-}" = "--file" ]; then
   echo "avg ctx    : $avg   <- this number times requests is the token count"
   echo
   echo "context carried, by decile of the session:"
-  jq -r "$USAGE_JQ" "$F" 2>/dev/null \
+  jq -Rr "$USAGE_JQ" "$F" 2>/dev/null \
     | awk "$DEDUPE_AWK"' END{ for (k=1;k<=n;k++) { id=order[k]; print a[id]+b[id]+c[id] } }' \
     | awk -v n="$reqs" '{a[NR]=$1} END{ for(d=1;d<=10;d++){
         lo=int((d-1)*n/10)+1; hi=int(d*n/10); s=0; c=0;
@@ -129,17 +144,18 @@ for d in "$PROJECTS"/*/; do
     res=$(acct "$f"); [ -z "$res" ] && continue
     IFS=$'\t' read -r reqs cr cw inp out peak avg <<< "$res"
     read -r wfiles wtok <<< "$(workers_total "$f")"
-    tot=$((cr+cw+inp+out+wtok))
+    main=$((cr+cw+inp+out)); tot=$((main+wtok))
     short=$(echo "$proj" | sed -E 's/^-(Users|home)-[^-]+-//' | cut -c1-34)
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$tot" "$short" "$reqs" "$avg" "$peak" "$wtok" "$out" "$(basename "$f" .jsonl | cut -c1-8)"
+    [ -n "$short" ] || short=$proj
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$tot" "$short" "$reqs" "$avg" "$peak" "$wtok" "$out" "$main" "$(basename "$f" .jsonl | cut -c1-8)"
   done
-done | sort -rn | head -15 | while IFS=$'\t' read -r tot short reqs avg peak wtok out sid; do
+done | sort -rn | head -15 | while IFS=$'\t' read -r tot short reqs avg peak wtok out main sid; do
   printf "%-10s %-34s %7s %9s %9s %9s %8.2f%%  %s\n" \
     "$(human $tot)" "$short" "$reqs" "$avg" "$peak" "$(human $wtok)" \
-    "$(awk -v a=$out -v b=$tot 'BEGIN{printf "%.2f", 100*a/b}')" "$sid"
+    "$(pct $out $main 2)" "$sid"
 done
 echo
-echo "TOTAL includes the session's workers. REQS, AVG_CTX and PEAK are the main session's."
+echo "TOTAL includes the session's workers. REQS, AVG_CTX, PEAK and OUT% are the main session's."
 echo "Rule of thumb: tokens ≈ requests × avg_ctx. Halve either and the token count halves."
 echo "Tokens are not money: each model has its own price, and re-read context is billed"
 echo "at a fraction of the input price."

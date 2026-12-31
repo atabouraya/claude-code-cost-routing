@@ -85,7 +85,7 @@ helper runs on Opus too.
 | `architect` (Opus) | One hard judgment call. Read-only. |
 | `oracle` (Fable) | One question that Opus failed on, is expensive to undo, or must be held in mind all at once. Read-only. |
 | `orchestrate` skill | Turns a spec or backlog into a task table with file ownership, then dispatches. |
-| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. Covers this plugin's workers, your own agents and the built-in general-purpose agent. |
+| `dispatch-guard` hook | Blocks a second concurrent worker that can edit, until file ownership is recorded. Every agent counts as one that can edit unless its name is on a short read-only list, which you can add to. |
 | `script-candidate` hook | Points out a command shape once it has repeated three times. Advice only. |
 | `session-ledger` hook | Appends one line per session: final context size and transcript size. |
 | `ctx-usage` | Shows where sessions' tokens went, from local transcripts. |
@@ -169,20 +169,20 @@ It is on the path inside Claude's own shell, not in your terminal. Ask Claude to
 | Command | Shows |
 |---|---|
 | `ctx-usage` | The 15 sessions with the most tokens, across all projects |
-| `ctx-usage <part of a project name>` | The sessions of matching projects |
+| `ctx-usage <part of a project name>` | The top 15 sessions of matching projects |
 | `ctx-usage --file <transcript.jsonl>` | One session, its workers, and how its context grew |
 | `ctx-usage --ledger` | Recent lines of the session ledger |
 | `ctx-usage --shapes` | The command shapes that repeat most |
 
 ## Where data goes
 
-Everything the plugin writes lives under one directory:
+Everything the hooks write lives under one directory:
 `$CLAUDE_CONFIG_DIR/cost-routing` (by default `~/.claude/cost-routing`). Set
 `COST_ROUTING_DATA` to move it.
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes.tsv` | One line per shell command Claude runs: the program, a subcommand for well-known tools, and flag names. Arguments are never stored. Trimmed at 20,000 lines |
+| `telemetry/shapes-v2.tsv` | One line per shell command Claude runs, except navigation and other trivial commands (`cd`, `ls`, `echo`, `date` and the like), very short ones, and ones that mention `.claude/scripts/` or `ctx-usage`: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`, the separators `;` `\|` `&`, and `_` for any other command. The command text, its arguments and its flags are not stored; an argument shows up only if it is itself one of the listed words. Trimmed at 20,000 lines |
 | `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
@@ -192,30 +192,66 @@ Everything the plugin writes lives under one directory:
 |---|---|
 | `COST_ROUTING_DATA` | Data directory |
 | `COST_ROUTING_DISPATCH_OFF` | Set to turn the one-writer guard off |
-| `COST_ROUTING_DISPATCH_TTL` | Seconds before a stale worker marker is dropped (default 1800) |
+| `COST_ROUTING_READONLY_AGENTS` | Names of agents that never edit files, added to the guard's read-only list |
+| `COST_ROUTING_DISPATCH_TTL` | Seconds, rounded up to whole minutes, before the slot of a dispatch that never reported back is freed (default 1800) |
+| `COST_ROUTING_WORKER_TTL` | Seconds, rounded up to whole minutes, before the slot of a started worker that never reported stopping is freed (default 14400) |
 | `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
+| `COST_ROUTING_SHAPE_PRINT` | Set to make the hook print how it simplifies a command and store nothing (for debugging) |
 | `COST_ROUTING_SHAPE_AT` | Repeats before the nudge (default 3) |
-| `COST_ROUTING_LEDGER_OFF` | Set to turn the session ledger off |
+| `COST_ROUTING_LEDGER_OFF` | Set to stop writing the session ledger |
 
 ## Limits
 
 - `oracle` is pinned to Fable. If your plan has no Fable access, change `model:` in
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
-- The one-writer guard knows this plugin's workers and your project and personal agents.
-  It cannot see another plugin's agents, so it lets those through.
-- The one-writer guard checks the ownership you declare, not what workers do. It refuses
-  a manifest that lists one file under two workers, but it cannot see which files a
-  worker goes on to edit. Once a valid manifest exists, the guard stays open for the rest
-  of that session.
+- The one-writer guard does not read agent definitions. It lets an agent run beside
+  an editor only when the agent's name is on its read-only list: this plugin's `scout`,
+  `architect`, `oracle` and `digest` (which writes only its own digest file), and the
+  built-in `Explore` and `Plan`. Every other agent counts as one that can edit,
+  including another plugin's agents and read-only agents of your own.
+- To add an agent that never edits files, put its name in
+  `COST_ROUTING_READONLY_AGENTS`, or in a file named `readonly-agents` in the data
+  directory. Separate names with commas, spaces or line breaks; anything after a `#` is
+  ignored. Write a plugin's agent as `plugin:name`. Names are matched whole, without
+  regard to case, and may hold only letters, digits and `: . _ -`.
+- The list goes by name only. The guard takes your word for a name you add, and an
+  agent of your own that reuses a listed name such as `scout` is let through whatever
+  its tools.
+- A worker dispatched with its own worktree is not blocked and does not block others.
+- The manifest is accepted only in an exact form: one line per task, starting with the
+  worker's name and a colon, then the files or folders it owns as paths relative to
+  the project, separated by spaces, for example `builder: src/api lib/util.ts`. Paths
+  may use letters, digits and `. _ / @ + -` only. Any other line, an absolute path, a
+  path with `..`, a pattern, a quoted path, or more than 500 paths makes the guard
+  refuse the manifest. It is also refused when one path is given to two lines, or a
+  folder to one line and a file inside it to another; paths are compared without
+  regard to case. A refused manifest does not unlock the guard. Files whose names need
+  other characters cannot be listed; list their folder.
+- The guard checks the ownership you declare, not what workers do. It cannot see which
+  files a worker goes on to edit, and it does not check that the worker being dispatched
+  is one the manifest names. Once a valid manifest exists, the guard stays open for the
+  rest of that session.
 - The guard forgets a worker when it stops. A worker you later continue with a follow-up
   message is not counted again. A dispatch whose permission prompt you decline keeps its
-  slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`).
+  slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`). A background worker that is
+  killed without reporting that it stopped keeps its slot for up to 4 hours
+  (`COST_ROUTING_WORKER_TTL`), and a worker that really runs longer than that stops
+  being counted. A worker whose launch report the guard does not recognise, and a
+  foreground worker, are counted for 30 minutes at most. If Claude Code ever reported
+  the start of a dispatch again after that dispatch had finished, it would hold a slot
+  for the same 30 minutes. To clear a slot by hand, delete the session's folder under
+  `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
-- The script note works on coarse shapes. Because arguments are never stored, two runs
-  of a program with the same flags and different arguments count as the same shape. It
-  looks at the first line of a command only, and ignores very short commands such as
-  `jq -c '.' file`.
+- The script note groups commands coarsely: by command names and flag names, not by
+  argument values or how many there are. It reads a command up to its first
+  line break outside quotes, after any leading comment lines, ignores very short commands such as `jq -c '.' file`, and can group two
+  unusual commands together or apart when their shell syntax is beyond its scanner.
+- The command log stores a fingerprint, which is twelve hex digits of a hash of the
+  simplified command. It cannot be read back, but someone who can read the log and can
+  guess a whole command could check the guess against it.
+- Versions before 0.1.2 wrote more of each command to `telemetry/shapes.tsv`. This
+  version does not read or change that file. Delete it after updating.
 - The hooks are written for macOS and Linux shells.
 - The size of the saving has not been measured. The table above says what changes, not
   how much you will save. Use `ctx-usage` before and after to see for yourself.
