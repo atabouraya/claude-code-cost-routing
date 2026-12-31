@@ -326,16 +326,16 @@
     /* ---- 3. the hooks ---- */
     var go = function (s) { return L("allow", "The helper starts", s); };
     var dispatch = C([
-      S({ t: "Is this a helper the hook cannot look up, or is it being started by another helper?",
-          x: "The hook reads a helper’s definition file to learn what it can do. It can find this plugin’s helpers, and those defined in your project or in your own agents folder.",
-          y: "A helper from a different plugin, or one the hook finds no definition for.", n: "cost-routing:grunt, a helper defined in your project’s .claude/agents, or the built-in general-purpose helper.",
-          w: "The hook cannot tell whether an unknown helper edits files, so it does not interfere.",
+      S({ t: "Is it being started by another helper?",
+          x: "A helper can start helpers of its own. Those arrive under the same conversation as the helper that started them.",
+          y: "A builder that starts a scout.", n: "A helper started by the main conversation.",
+          w: "The hook cannot tell a nested helper’s run apart from its parent’s, so it does not interfere.",
           m: "hooks/dispatch-guard.sh" }, go("It is not tracked, so this check cannot protect against clashes with it.")),
       S({ t: "Is this helper able to edit your files?",
-          x: "Some helpers change code. Others only read and report.",
-          y: "grunt and builder.", n: "scout, architect and oracle only read; digest writes only its own summary file.",
+          x: "The hook does not look inside a helper. It keeps a short list of helpers known never to edit files, and treats every other helper as one that can.",
+          y: "grunt, builder, the built-in general-purpose helper, a helper from another plugin, or one of your own that is not on the list.", n: "scout, architect, oracle and the built-in Explore and Plan only read; digest writes only its own summary file. A name you added to the list counts too.",
           w: "Read-only helpers can run side by side freely.",
-          m: "hooks/dispatch-guard.sh", d: "The hook looks for the helper’s definition by file name and name line, in your project, your personal folder and this plugin. A helper counts as one that can edit unless every definition found proves otherwise in one exact form: each line of its header is a plain “key: value” on one line with no comments, and its tools are listed and each is one the hook knows cannot edit files, or it lists no tools and gives up Edit, Write and NotebookEdit under disallowedTools, or it says concurrency: parallel, as digest’s does. Anything else, including a tool the hook does not know, counts as one that can edit, and a definition whose name the hook cannot read counts for every helper. A helper given its own worktree is not counted. A dispatch that names no helper runs as the general-purpose helper and is counted too. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
+          m: "hooks/dispatch-guard.sh", d: "The hook lets a helper run beside one that can edit only when its name is on the read-only list: this plugin’s scout, architect, oracle and digest, and the built-in Explore and Plan. You can add names in COST_ROUTING_READONLY_AGENTS or in a file named readonly-agents in the data folder. Every other helper counts as one that can edit. A helper given its own worktree is not counted. A dispatch that names no helper runs as the general-purpose helper and is counted too. scout, architect and oracle can still run shell commands, which could change files; only their instructions keep them from doing so." }, go("Any number of these can run at the same time."), true),
       S({ t: "Has Claude already written down which helper owns which files?",
           x: "That list is called a manifest. The orchestrate skill writes it before starting several helpers.",
           y: "You approved a task table and the list was saved.", n: "Claude is starting a second helper on impulse.",

@@ -5,7 +5,6 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 H="$ROOT/hooks"
 export COST_ROUTING_DATA=$(mktemp -d)
 export CLAUDE_PLUGIN_ROOT="$ROOT"
-export COST_ROUTING_AGENT_DIR="$ROOT/agents"
 # Never the developer's own agents, projects or settings.
 export CLAUDE_CONFIG_DIR=$(mktemp -d) CLAUDE_PROJECT_DIR=$(mktemp -d)
 trap 'rm -rf "$COST_ROUTING_DATA"' EXIT
@@ -55,14 +54,6 @@ printf '# plan\nbuilder:\tsrc/a.ts src/a.ts\ngrunt:\tsrc/b.ts\n' > "$COST_ROUTIN
 o=$(dg PreToolUse xp builder y1); o=$(dg PreToolUse xp grunt y2)
 [ -z "$o" ] && { echo "  ok   a disjoint manifest with comments still unlocks it"; pass=$((pass+1)); } || { echo "  FAIL disjoint manifest rejected: $o"; fail=$((fail+1)); }
 
-# Fail OPEN on everything it cannot read.
-o=$(dg PreToolUse x5 builder f1); o=$(dg PreToolUse x5 no-such-agent f2)
-[ -z "$o" ] && { echo "  ok   unknown agent fails open"; pass=$((pass+1)); } || { echo "  FAIL blocked an unknown agent: $o"; fail=$((fail+1)); }
-# A name is matched literally. One that is a path or a pattern matches no agent.
-o=$(dg PreToolUse x6 "[a-z]+" g1); o=$(dg PreToolUse x6 "[a-z]+" g2)
-[ -z "$o" ] && { echo "  ok   a pattern-shaped agent name matches no agent"; pass=$((pass+1)); } || { echo "  FAIL pattern-shaped name matched an agent: $o"; fail=$((fail+1)); }
-o=$(dg PreToolUse x6b "../agents/builder" g1); o=$(dg PreToolUse x6b "../agents/builder" g2)
-[ -z "$o" ] && { echo "  ok   a path-shaped agent name matches no agent"; pass=$((pass+1)); } || { echo "  FAIL path-shaped name matched an agent: $o"; fail=$((fail+1)); }
 o=$(printf '{"hook_event_name":"PreToolUse","session_id":"x7"}' | "$H/dispatch-guard.sh")
 [ -z "$o" ] && { echo "  ok   a payload with no agent fails open"; pass=$((pass+1)); } || { echo "  FAIL spoke on an empty payload: $o"; fail=$((fail+1)); }
 o=$(dg PreToolUse x8 builder h1); o=$(COST_ROUTING_DISPATCH_OFF=1 dg PreToolUse x8 grunt h2)
@@ -72,17 +63,6 @@ o=$(dg PreToolUse x8 builder h1); o=$(COST_ROUTING_DISPATCH_OFF=1 dg PreToolUse 
 o=$(dg PreToolUse x9 builder j1); o=$(dg PreToolUse x9 grunt j2 ',"agent_id":"nested1"')
 [ -z "$o" ] && { echo "  ok   a nested dispatch is not charged to the parent"; pass=$((pass+1)); } || { echo "  FAIL nested dispatch blocked: $o"; fail=$((fail+1)); }
 
-# Writers are decided by `tools:` frontmatter, not a hardcoded list.
-grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/grunt.md" && grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/builder.md" \
-  && { echo "  ok   grunt and builder still declare Edit/Write"; pass=$((pass+1)); } || { echo "  FAIL writer agents no longer match the guard's test"; fail=$((fail+1)); }
-for a in scout architect; do
-  grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/$a.md" && { echo "  FAIL $a now declares a write tool"; fail=$((fail+1)); } || { echo "  ok   $a is still read-only"; pass=$((pass+1)); }
-done
-
-# digest DOES declare Write — writing a digest file is its output, not a mutation. It
-# opts out explicitly, and must fan out, because the context rules ask for exactly that.
-grep -qiE '^concurrency:[[:space:]]*parallel' "$ROOT/agents/digest.md" \
-  && { echo "  ok   digest declares concurrency: parallel"; pass=$((pass+1)); } || { echo "  FAIL digest lost its opt-out"; fail=$((fail+1)); }
 o=$(dg PreToolUse xa digest p1); o=$(dg PreToolUse xa digest p2); o=$(dg PreToolUse xa digest p3)
 [ -z "$o" ] && { echo "  ok   digest workers fan out despite declaring Write"; pass=$((pass+1)); } || { echo "  FAIL digest fan-out blocked: $o"; fail=$((fail+1)); }
 o=$(dg PreToolUse xb builder q1); o=$(dg PreToolUse xb grunt q2)
@@ -90,12 +70,12 @@ echo "$o" | grep -q '"deny"' && { echo "  ok   the opt-out did not weaken the re
 
 # Installed as a plugin, a worker is dispatched as <plugin>:<name>. The guard must
 # resolve that to the plugin's own agents directory, and fail open on another plugin's.
-o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xc cost-routing:builder r1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xc cost-routing:grunt r2)
+o=$(dg PreToolUse xc cost-routing:builder r1); o=$(dg PreToolUse xc cost-routing:grunt r2)
 echo "$o" | grep -q '"deny"' && { echo "  ok   plugin-prefixed writers are recognised"; pass=$((pass+1)); } || { echo "  FAIL plugin-prefixed writer not recognised: $o"; fail=$((fail+1)); }
-o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xd cost-routing:scout s1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xd cost-routing:scout s2)
+o=$(dg PreToolUse xd cost-routing:scout s1); o=$(dg PreToolUse xd cost-routing:scout s2)
 [ -z "$o" ] && { echo "  ok   plugin-prefixed read-only workers fan out"; pass=$((pass+1)); } || { echo "  FAIL plugin-prefixed reader blocked: $o"; fail=$((fail+1)); }
-o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xe other-plugin:builder u1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xe other-plugin:builder u2)
-[ -z "$o" ] && { echo "  ok   another plugin's agents fail open"; pass=$((pass+1)); } || { echo "  FAIL blocked another plugin's agent: $o"; fail=$((fail+1)); }
+o=$(dg PreToolUse xe other-plugin:builder u1); o=$(dg PreToolUse xe other-plugin:builder u2)
+echo "$o" | grep -q '"deny"' && { echo "  ok   another plugin's agents count as editors"; pass=$((pass+1)); } || { echo "  FAIL another plugin's editor let through: $o"; fail=$((fail+1)); }
 
 # The skill has to be loadable and must not fire on a single edit.
 SK="$ROOT/skills/orchestrate/SKILL.md"
@@ -129,14 +109,9 @@ for i in $(seq 1 40); do
 done
 [ "$races" -eq 0 ] && { echo "  ok   simultaneous dispatches: exactly one passes, 40 of 40"; pass=$((pass+1)); } || { echo "  FAIL simultaneous dispatches both decided alike in $races of 40 runs"; fail=$((fail+1)); }
 
-# An agent with no tools line inherits every tool, so it is a writer.
-AD=$(mktemp -d); printf -- '---\nname: helper\ndescription: x\n---\nbody\n' > "$AD/helper.md"
-o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse xt helper h1); o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse xt helper h2)
-echo "$o" | grep -q '"deny"' && { echo "  ok   an agent with no tools line is treated as a writer"; pass=$((pass+1)); } || { echo "  FAIL toolless agent treated as read-only: $o"; fail=$((fail+1)); }
-rm -rf "$AD"
 
 # The built-in general-purpose agent can edit and has no definition file.
-o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xu general-purpose g1); o=$(COST_ROUTING_AGENT_DIR= dg PreToolUse xu general-purpose g2)
+o=$(dg PreToolUse xu general-purpose g1); o=$(dg PreToolUse xu general-purpose g2)
 echo "$o" | grep -q '"deny"' && { echo "  ok   two general-purpose agents are guarded"; pass=$((pass+1)); } || { echo "  FAIL general-purpose not guarded: $o"; fail=$((fail+1)); }
 
 # Ids become file names. A crafted or empty one must touch nothing.
@@ -163,24 +138,74 @@ echo "$o" | grep -q '"deny"' && gok "a dispatch with no agent type is guarded" |
 o=$(dg PreToolUse y2 fork k1); o=$(dg PreToolUse y2 fork k2)
 echo "$o" | grep -q '"deny"' && gok "two forks are guarded" || gbad "forks not guarded: $o"
 
-# The tools line may be a list, and an agent may give up the editing tools by name.
-AD=$(mktemp -d)
-printf -- '---\nname: lister\ntools:\n  - Read\n  - Edit\n---\nbody\n' > "$AD/lister.md"
-printf -- '---\nname: reader\ntools:\n  - Read\n  - Grep\n---\nbody\n' > "$AD/reader.md"
-printf -- '---\nname: denied\ndisallowedTools: Edit, Write, NotebookEdit\n---\nbody\n' > "$AD/denied.md"
-printf -- '---\nname: half\ndisallowedTools: Write\n---\nbody\n' > "$AD/half.md"
-printf -- '---\nname: half2\ndisallowedTools: Edit\n---\nbody\n' > "$AD/half2.md"
-printf -- '---\nname: blank\ntools:\ndescription: x\n---\nbody\n' > "$AD/blank.md"
-printf -- '---\nname: todo\ntools: Read, TodoWrite\n---\nEdit Write in the body\n' > "$AD/todo.md"
-two() { o=$(COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t1); COST_ROUTING_AGENT_DIR="$AD" dg PreToolUse "$1" "$2" t2; }
-two y3 lister | grep -q '"deny"' && gok "a tools list that includes Edit is a writer" || gbad "list-form tools read as read-only"
-[ -z "$(two y4 reader)" ] && gok "a tools list without editing tools is read-only" || gbad "read-only list blocked"
-[ -z "$(two y5 denied)" ] && gok "an agent that gives up Edit, Write and NotebookEdit is read-only" || gbad "disallowedTools ignored"
-two y6 half | grep -q '"deny"' && gok "giving up only Write still leaves a writer" || gbad "half-denied agent read as read-only"
-two y6b half2 | grep -q '"deny"' && gok "giving up only Edit still leaves a writer" || gbad "Edit-only denial read as read-only"
-two y6c blank | grep -q '"deny"' && gok "an empty tools entry inherits every tool" || gbad "empty tools read as read-only"
-[ -z "$(two y7 todo)" ] && gok "TodoWrite is not an editing tool" || gbad "TodoWrite counted as Write"
-rm -rf "$AD"
+# The read-only list. Only a name on it fans out; every other agent is an editor.
+twice() { o=$(dg PreToolUse "$1" "$2" t1); dg PreToolUse "$1" "$2" t2; }
+reader() { [ -z "$(twice "$1" "$2")" ] && gok "read-only: $3" || gbad "blocked as an editor: $3"; }
+editor() { twice "$1" "$2" | grep -q '"deny"' && gok "editor: $3" || gbad "let through: $3"; }
+for a in scout architect oracle digest Explore Plan; do
+  reader "la-$a" "$a" "$a"; reader "lb-$a" "cost-routing:$a" "cost-routing:$a"
+done
+reader lc1 EXPLORE "a listed name in capitals"
+reader lc2 Cost-Routing:Scout "the plugin prefix and name in another case"
+for a in builder grunt cost-routing:builder cost-routing:grunt general-purpose General-Purpose claude fork statusline-setup no-such-agent; do
+  editor "ld-$(printf '%s' "$a" | tr -c 'A-Za-z0-9' '-')" "$a" "$a"
+done
+editor le1 other-plugin:scout "another plugin's agent that shares a listed name"
+editor le2 cost-routing:cost-routing:scout "a doubled plugin prefix"
+editor le3 cost-routing: "a plugin prefix with no name"
+editor le4 scout2 "a listed name with something after it"
+editor le5 xscout "a listed name with something before it"
+editor le6 'scout ' "a listed name with a trailing space"
+editor le7 ' scout' "a listed name with a leading space"
+editor le8 'scout\n' "a listed name with a trailing line break"
+editor le9 'x\nscout' "a listed name on a second line"
+editor le10 'sc\u043eut' "a listed name with a look-alike letter"
+editor le11 'scout*' "a pattern"
+editor le12 '[a-z]+' "a pattern-shaped name"
+editor le13 '../agents/scout' "a path-shaped name"
+editor le14 'scout:scout' "a listed name used as a prefix"
+ntype() { o=$(printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"t1","tool_input":{"subagent_type":%s}}' "$1" "$2" | "$H/dispatch-guard.sh")
+          printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"t2","tool_input":{"subagent_type":%s}}' "$1" "$2" | "$H/dispatch-guard.sh"; }
+ntype le15 '["scout"]' | grep -q '"deny"' && gok "editor: a name given as a list" || gbad "let through: a name given as a list"
+ntype le16 '{"a":"scout"}' | grep -q '"deny"' && gok "editor: a name given as an object" || gbad "let through: a name given as an object"
+ntype le17 '7' | grep -q '"deny"' && gok "editor: a name given as a number" || gbad "let through: a name given as a number"
+# Names the user adds.
+export COST_ROUTING_READONLY_AGENTS='reviewer, other-plugin:linter Auditor # helper2'
+reader lf1 reviewer "a name added by the user"
+reader lf2 REVIEWER "an added name in another case"
+reader lf3 other-plugin:linter "another plugin's agent added with its prefix"
+reader lf4 auditor "an added name written with a capital"
+editor lf5 linter "an added plugin agent without its prefix"
+editor lf6 reviewer2 "an added name with something after it"
+editor lf7 helper2 "a name after a # is not added"
+editor lf8 '#' "the # itself is not a name"
+editor lf9 builder "an agent the user did not add"
+COST_ROUTING_READONLY_AGENTS='*' editor lf10 builder "a * in the user's list matches nothing"
+COST_ROUTING_READONLY_AGENTS='.*' editor lf11 builder "a pattern in the user's list matches nothing"
+COST_ROUTING_READONLY_AGENTS='build' editor lf12 builder "part of a name in the user's list matches nothing"
+COST_ROUTING_READONLY_AGENTS=',, ,' editor lf13 builder "an empty user list adds nothing"
+COST_ROUTING_READONLY_AGENTS='builder' reader lf14 builder "the user may add any agent"
+COST_ROUTING_READONLY_AGENTS='builder' editor lf15 cost-routing:builder "the prefixed name when only the bare one was added"
+unset COST_ROUTING_READONLY_AGENTS
+printf '# my read-only agents\r\nfilea\r\n\nFileB, filec   # trailing note named\n  other:filed\n#hidden\n' > "$COST_ROUTING_DATA/readonly-agents"
+for a in filea fileb filec other:filed; do reader "lg-$(printf '%s' "$a" | tr -c 'a-z' '-')" "$a" "$a, from the file"; done
+editor lg5 hidden "a commented-out line in the file"
+editor lg6 named "a word after a # in the file"
+editor lg7 my "a word from a comment line"
+editor lg8 filed "a prefixed entry in the file, without its prefix"
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$COST_ROUTING_DATA/readonly-agents"; editor lg9 filea "nothing is added from a file that cannot be read"; chmod 600 "$COST_ROUTING_DATA/readonly-agents"
+fi
+rm -f "$COST_ROUTING_DATA/readonly-agents"; mkdir "$COST_ROUTING_DATA/readonly-agents"
+editor lg10 filea "nothing is added when the file is a folder"; reader lg11 scout "and the built-in list still works"
+rmdir "$COST_ROUTING_DATA/readonly-agents"
+o=$(dg PreToolUse lh1 builder t1); o=$(dg PreToolUse lh1 my-agent t2)
+echo "$o" | grep -q 'COST_ROUTING_READONLY_AGENTS' && echo "$o" | grep -q 'readonly-agents' && gok "the denial says how to add a read-only agent" || gbad "denial does not mention the list: $o"
+# The agents this plugin lists as read-only must not declare an editing tool.
+for a in scout architect oracle; do
+  grep -qiE '^tools:.*(Edit|Write)' "$ROOT/agents/$a.md" && gbad "$a is listed as read-only but declares an editing tool" || gok "$a declares no editing tool"
+done
+
 
 # Age limits. A started worker outlives the short limit; a small limit keeps fresh markers.
 o=$(dg PreToolUse y8 builder w1)
@@ -219,219 +244,6 @@ mf y13 'builder\ngrunt\n' | grep -q '"deny"' && gok "a manifest that names no fi
 mf y14 'builder: ./src/a.ts\ngrunt: src/a.ts\n' | grep -q 'src/a.ts' && gok "./file and file are the same file" || gbad "./ prefix hid an overlap"
 [ -z "$(mf y15 'builder: src/a.ts\ngrunt: src/b.ts\n')" ] && gok "a disjoint manifest still unlocks" || gbad "disjoint manifest blocked"
 
-# --- third review round: strict reading, safe-side defaults -----------------------------
-AD=$(mktemp -d); mkdir -p "$AD/team/sub"
-def() { printf -- "$2" > "$AD/$1"; }
-# Definitions whose name cannot be read for certain count for every agent, so they
-# live in a folder of their own.
-ADW=$(mktemp -d); defw() { printf -- "$2" > "$ADW/$1"; }
-def renamed-file.md '---\nname: realname\ntools: Read, Edit\n---\n'
-def team/sub/deep.md '---\nname: deepone\ntools: Read, Write\n---\n'
-def crlf.md '---\r\nname: crlf\r\ntools: Read, Edit\r\n---\r\n'
-def trail.md '--- \nname: trail\ntools: Read, Edit\n--- \n'
-def commented.md '---\nname: commented\ntools:\n  - Read\n  # the next one edits\n\n  - Edit\n---\n'
-def flow.md '---\nname: flow\ntools: [Read,\n  Edit]\n---\n'
-def flow1.md '---\nname: flow1\ntools: [Read, Grep]\n---\n'
-def never.md '---\nname: never\ntools: Read, Edit\nconcurrency: parallel-never\n---\n'
-def par.md '---\nname: par\ntools: Read, Write\nconcurrency: "parallel"  # output only\n---\n'
-def flat.md '---\nname: flat\ntools:\n- Read\n- Grep\n---\n'
-def flatdis.md '---\nname: flatdis\ndisallowedTools:\n- Edit\n- Write\n- NotebookEdit\n---\n'
-def note.md '---\nname: note\ntools: Read, Grep # no Edit here\n---\n'
-def mcp.md '---\nname: mcp\ntools: Read, mcp__jira__*\n---\n'
-def minus.md '---\nname: minus\ntools: Read, Edit, Write\ndisallowedTools: Edit, Write\n---\n'
-def star.md '---\nname: star\ntools: "*"\n---\n'
-def nb.md '---\nname: nb\ntools: Read, NotebookEdit\n---\n'
-def multi.md '---\nname: multi\ntools: Read, MultiEdit\n---\n'
-def lower.md '---\nname: lower\nTools: read, edit\n---\n'
-def open.md '---\nname: open\ntools: Read\n'
-def nofm.md 'name: nofm\ntools: Read\n'
-def odd.md '---\nname: odd\ntools:\n  Read\n  Grep\n---\n'
-defw byfile.md '---\ndescription: no name line\ntools: Read, Edit\n---\n'
-def crlfread.md '---\r\nname: crlfread\r\ntools: Read, Grep\r\n---\r\n'
-def trailread.md '--- \nname: trailread\ntools: Read\n---\t\n'
-def nofm2.md 'name: nofm2\ntools: Read\n---\n'
-def commentread.md '---\nname: commentread\ntools:\n  - Read\n  # only reading\n\n  - Grep\n---\n'
-def odd2.md '---\nname: odd2\ntools:\n  - Read\n  Edit\n---\n'
-def pat.md '---\nname: pat\ntools: Read, Bash(git log *), Grep\n---\n'
-is_editor() { two "$1" "$2" | grep -q '"deny"' && gok "editor: $3" || gbad "read as read-only: $3"; }
-is_reader() { [ -z "$(two "$1" "$2")" ] && gok "read-only: $3" || gbad "blocked as an editor: $3"; }
-is_editor z1 realname "found by its name line, not its file name"
-is_editor z2 deepone "found in a subfolder"
-is_editor z3 crlf "a definition with Windows line endings"
-is_editor z4 trail "a --- line with a trailing space"
-is_editor z5 commented "a comment and a blank line inside the tools list"
-is_editor z6 flow "a [..] list that continues on the next line"
-is_reader z7 flow1 "a [..] list without editing tools"
-is_editor z8 never "concurrency: parallel-never is not parallel"
-is_editor z9 par "concurrency: parallel followed by a comment (comments are not accepted)"
-is_reader z10 flat "an unindented list without editing tools"
-is_reader z11 flatdis "the three editing tools given up in an unindented list"
-is_editor z12 note "a comment after the tools (comments are not accepted)"
-is_reader z13 mcp "a tool name that merely contains *"
-is_editor z14 minus "editing tools listed and also given up (not a form the guard accepts)"
-is_editor z15 star "tools: \"*\""
-is_editor z16 nb "NotebookEdit"
-is_editor z17 multi "MultiEdit"
-is_editor z18 lower "keys and tool names in another case"
-is_editor z19 open "frontmatter that never closes"
-is_editor z20 nofm "a file with no frontmatter"
-is_editor z21 odd "a tools block that is not a list"
-is_reader z22 pat "a tool with a pattern in parentheses"
-AD="$ADW" is_editor z23 byfile "found by its file name when it has no name line"
-is_reader z24 crlfread "a read-only definition with Windows line endings"
-is_reader z25 trailread "a read-only definition with spaces after ---"
-is_editor z26 nofm2 "a --- that closes frontmatter which never opened"
-is_editor z27 commentread "a comment inside a tools list (comments are not accepted)"
-is_editor z28 odd2 "a line under tools that is not a list item"
-# Fourth round: only exact forms prove an agent read-only.
-def cont.md '---\nname: cont\ntools: Read, Grep,\n  Edit, Write\n---\n'
-def cont2.md '---\nname: cont2\ntools: Read, Grep\n  Edit\n---\n'
-def spaced.md '---\nname: spaced\ntools: Read Grep Edit Write\n---\n'
-def semi.md '---\nname: semi\ntools: Read; Edit\n---\n'
-def dashsp.md '---\nname: dashsp\ntools:\n  - Read Edit\n---\n'
-def capkey.md '---\nname: capkey\nTools: Read\n---\n'
-def lowdis.md '---\nname: lowdis\ndisallowedtools: Edit, Write, NotebookEdit\n---\n'
-def lowtool.md '---\nname: lowtool\ndisallowedTools: edit, write, notebookedit\n---\n'
-def twodis.md '---\nname: twodis\ndisallowedTools: Edit, Write\n---\n'
-def alias.md '---\nname: alias\ntools: *e\n---\n'
-def qkey.md '---\nname: qkey\ntools: Read\n"tools": Edit\n---\n'
-def dupkey.md '---\nname: dupkey\ntools: Read\ntools: Read\n---\n'
-def esc.md '---\nname: esc\ntools: "E\\x64it"\n---\n'
-def nul.md '---\nname: nul\ntools: null\n---\n'
-def unknown.md '---\nname: unknown\ntools: Read, SomeNewTool\n---\n'
-def lowread.md '---\nname: lowread\ntools: read, grep\n---\n'
-defw nn-file.md '---\nname: notename # the deploy agent\ntools: Read, Edit\n---\n'
-def qn-file.md '---\nname: "qname"\ntools: Read, Edit\n---\n'
-def twin-a.md '---\nname: twin\ntools: Read\n---\n'
-def twin-b.md '---\nname: twin\ntools: Read, Edit\n---\n'
-def shadow.md '---\nname: something-else\ntools: Read, Edit\n---\n'
-def body.md '---\nname: carrier\ntools: Read, Edit\n---\nThis text mentions\nname: bodyname\n'
-def space.md '---\nname: Deploy Bot\ntools: Read, Edit\n---\n'
-def mcpok.md '---\nname: mcpok\ntools: Read, mcp__jira__get_issue, mcp__figma__*, Bash(git log *, git show *)\n---\n'
-def allsafe.md '---\nname: allsafe\ndescription: "Finds things: quickly, and # safely"\n\ntools: Read, Grep, Glob, Bash, LSP, WebFetch\nmodel: opus\n---\n'
-ln -s "$AD/renamed-file.md" "$AD/linked.md" 2>/dev/null
-mkdir -p "$AD/real-elsewhere"; printf -- '---\nname: viadir\ntools: Read, Write\n---\n' > "$AD/real-elsewhere/v.md"
-mkdir -p "$AD/outer"; ln -s "$AD/real-elsewhere" "$AD/outer/linkdir" 2>/dev/null
-is_editor z60 cont "tools continued on an indented line after a trailing comma"
-is_editor z61 cont2 "an indented line after a tools value"
-is_editor z62 spaced "tools separated by spaces"
-is_editor z63 semi "tools separated by a semicolon"
-is_editor z64 dashsp "two tools on one list line"
-is_editor z65 capkey "the key spelled Tools"
-is_editor z66 lowdis "the key spelled disallowedtools"
-is_editor z67 lowtool "given-up tools in lower case"
-is_editor z68 twodis "only Edit and Write given up, NotebookEdit kept"
-is_editor z69 alias "a YAML alias as the tools value"
-is_editor z70 qkey "a second, quoted tools key"
-is_editor z71 dupkey "the tools key given twice"
-is_editor z72 esc "a tool name written with an escape"
-is_editor z73 nul "tools: null"
-is_editor z74 unknown "a tool the guard does not know"
-is_editor z75 lowread "tool names in lower case"
-AD="$ADW" is_editor z76 notename "a name line with a comment"
-is_editor z77 qname "a quoted name"
-is_editor z78 twin "two definitions of one name, one of which edits"
-is_editor z79 shadow "a file named for the agent whose name line says otherwise"
-is_editor z80 bodyname "a name line in the body of another definition"
-is_editor z81 "Deploy Bot" "a name with a space"
-is_editor z82 REALNAME "a name in another case"
-is_editor z83 linked "a symlinked definition file"
-is_editor z84 viadir "a definition inside a symlinked folder"
-def paren.md '---\nname: paren\ntools: Read(a) Edit\n---\n'
-def noedit.md '---\nname: noedit\ndisallowedTools: Write, NotebookEdit\n---\n'
-def nowrite.md '---\nname: nowrite\ndisallowedTools: Edit, NotebookEdit\n---\n'
-def serial.md '---\nname: serial\ntools: Read, Grep\nconcurrency: serial\n---\n'
-def serialw.md '---\nname: serialw\ntools: Read, Edit\nconcurrency: serial\n---\n'
-is_editor z97 paren "a second tool after a pattern"
-is_editor z98 noedit "Edit not given up"
-is_editor z99 nowrite "Write not given up"
-is_editor z100 serialw "an editor with another concurrency value"
-is_reader z101 serial "a read-only agent with another concurrency value"
-is_reader z85 mcpok "MCP tools and a pattern with a comma"
-is_reader z86 allsafe "a read-only definition with a quoted description and a blank line"
-# Fifth round.
-def patdis.md '---\nname: patdis\ndisallowedTools: Edit(docs/**), Write(docs/**), NotebookEdit(docs/**)\n---\n'
-def patdis2.md '---\nname: patdis2\ndisallowedTools: Edit(docs/**), Write, NotebookEdit\n---\n'
-def crcomment.md '---\nname: crcomment\ntools:\n  - Read\n  # note\r  - Edit\n---\n'
-def crtail.md '---\nname: crtail\ntools:\n  - Read # note\r  - Edit\n---\n'
-def mlq.md '---\nname: mlq\ndescription: "some text\nconcurrency: parallel\nend: x"\ntools: Read, Edit\n---\n'
-def mlq2.md '---\nname: mlq2\ndescription: "Use this to\ntools: Read\nmore: yes"\n---\n'
-def dashes.md '---\nname: dashes\ndescription: Reviews code --- read only\ntools: Read, Grep\n---\n'
-def block.md '---\nname: block\ndescription: |\n  several lines\ntools: Read\n---\n'
-def colonval.md '---\nname: colonval\ndescription: Use it for this: reading\ntools: Read\n---\n'
-def parbad.md '---\nname: parbad\ntools: Read, Edit\n# a comment\nconcurrency: parallel\n---\n'
-def dupconc.md '---\nname: dupconc\ntools: Read\nconcurrency: parallel\nconcurrency: parallel\n---\n'
-def mcploose.md '---\nname: mcploose\ntools: Read, mcpwrite\n---\n'
-def nel.md '---\nname: nel\ntools: Read\xc2\x85tools2: Edit\n---\n'
-def ctl.md '---\nname: ctl\ntools: Read\x0b\n---\n'
-def colon-name.md '---\nname: team:editor\ntools: Read, Edit\n---\n'
-def cw.md '---\nname: code-writer\ntools: Read, Edit\n---\n'
-def qdis.md '---\nname: qdis\ntools: "Read", "Grep"\n---\n'
-is_editor z110 patdis "editing tools given up for a pattern only"
-is_editor z111 patdis2 "one editing tool given up for a pattern only"
-is_editor z112 crcomment "a list item hidden behind a carriage return in a comment"
-is_editor z113 crtail "a list item hidden behind a carriage return after an item"
-is_editor z114 mlq "a parallel line inside a quoted description that spans lines"
-is_editor z115 mlq2 "a tools line inside a quoted description that spans lines"
-is_editor z116 dashes "--- inside a value"
-is_editor z117 block "a description that spans lines"
-is_editor z118 colonval "a plain value with a colon and a space"
-is_editor z119 parbad "parallel in a definition that is not in the exact form"
-is_editor z120 dupconc "concurrency given twice"
-is_editor z121 mcploose "a tool whose name only starts with mcp"
-is_editor z122 nel "a next-line character inside a value"
-is_editor z123 ctl "a control character inside a value"
-is_editor z124 team:editor "an agent of your own with a colon in its name"
-is_editor z125 "Code Writer" "a name written with a space for a dash"
-is_editor z126 code_writer "a name written with an underscore for a dash"
-is_editor z127 qdis "quoted tool names"
-# A definition whose name cannot be read counts for every agent.
-defw wreader.md '---\nname: wreader\ntools: Read\n---\n'
-AD="$ADW" is_editor z128 wreader "a read-only agent beside a definition with an unreadable name"
-wild() { W=$(mktemp -d); printf -- "$1" > "$W/other-file.md"; printf -- '---\nname: clean\ntools: Read\n---\n' > "$W/clean.md"; AD="$W" is_editor "$2" clean "an editor hidden behind $3"; rm -rf "$W"; }
-wild '---\n"name": qk\ntools: Read, Edit\n---\n' z129 "a quoted name key"
-wild '---\nname:\n  nextline\ntools: Read, Edit\n---\n' z130 "a name on the next line"
-wild '---\nname: >-\n  folded\ntools: Read, Edit\n---\n' z131 "a folded name"
-wild '---\nname: !!str tagged\ntools: Read, Edit\n---\n' z132 "a tagged name"
-wild '---\nname: "esc\\x61ped"\ntools: Read, Edit\n---\n' z133 "a name with an escape"
-wild '---\nname: decoy\n"name": real\ntools: Read, Edit\n---\n' z134 "a second, quoted name key"
-wild '---\n  name: indented\n  tools: Read, Edit\n---\n' z135 "an indented frontmatter"
-wild '---\ntools: Read, Edit\n---\n' z136 "a definition with no name"
-W=$(mktemp -d); printf -- '# Notes\nname: nothing\n' > "$W/README.md"; printf -- '---\nname: clean\ntools: Read\n---\n' > "$W/clean.md"
-AD="$W" is_reader z137 clean "a file with no frontmatter does not count for other agents"
-# A folder too large or not fully readable counts as holding an editor.
-for k in $(seq 1 501); do printf -- '---\nname: filler%s\ntools: Read\n---\n' "$k" > "$W/f$k.md"; done
-AD="$W" is_editor z138 clean "more than 500 definitions in a folder"
-rm -f "$W"/f*.md; mkdir "$W/locked"; chmod 000 "$W/locked"
-if [ "$(id -u)" != 0 ]; then AD="$W" is_editor z139 clean "a subfolder that cannot be read"; fi
-chmod 700 "$W/locked"; rm -rf "$W"
-# Breakages that no test noticed when the code was broken on purpose.
-def hashy.md '---\nname: hashy\ndescription: reads #not a comment\ntools: Read\n---\n'
-def ctl.md '---\nname: ctl\ndescription: a\033b\ntools: Read\n---\n'
-def nel.md '---\nname: nel\ndescription: a\302\205b\ntools: Read\n---\n'
-def lsep.md '---\nname: lsep\ndescription: a\342\200\250b\ntools: Read\n---\n'
-def psep.md '---\nname: psep\ndescription: a\342\200\251b\ntools: Read\n---\n'
-def lonecr.md '---\nname: lonecr\ndescription: a\rb\ntools: Read\n---\n'
-def stray.md '---\nname: stray\ntools: Read\n- Grep\n---\n'
-def strayb.md '---\nname: strayb\ntools:\n  - Read\nmodel: sonnet\n  - Grep\n---\n'
-is_editor q1 hashy "a value with a # after a space"
-is_editor q2 ctl "a control character in a value"
-is_editor q3 nel "a next-line character in a value"
-is_editor q4 lsep "a line-separator character in a value"
-is_editor q5 psep "a paragraph-separator character in a value"
-is_editor q6 lonecr "a lone carriage return inside a line"
-is_editor q7 stray "a list item that belongs to no key"
-is_editor q8 strayb "a list item after another key"
-if [ "$(id -u)" != 0 ]; then
-  W=$(mktemp -d); printf -- '---\nname: clean\ntools: Read\n---\n' > "$W/clean.md"
-  printf -- '---\nname: locked\ntools: Read\n---\n' > "$W/locked.md"; chmod 000 "$W/locked.md"
-  AD="$W" is_editor q9 clean "a definition beside one that cannot be read"
-  chmod 600 "$W/locked.md"; rm -rf "$W"
-fi
-wild ' ---\nname: zz\ntools: Read, Edit\n---\n' q10 "an indented opening line"
-wild '--- #c\nname: zz\ntools: Read, Edit\n---\n' q11 "an opening line with a comment"
-wild '\357\273\277---\nname: zz\ntools: Read, Edit\n---\n' q12 "a byte-order mark"
-
 iso() { printf '{"hook_event_name":"PreToolUse","session_id":"%s","tool_name":"Agent","tool_use_id":"%s","tool_input":{"subagent_type":"builder","isolation":"worktree"}}' "$1" "$2" | "$H/dispatch-guard.sh"; }
 o=$(dg PreToolUse z87 builder i1); o=$(iso z87 i2)
 [ -z "$o" ] && gok "an editor given its own worktree is not blocked" || gbad "worktree-isolated editor blocked: $o"
@@ -444,30 +256,6 @@ touch -t "$(date -v-3H +%Y%m%d%H%M 2>/dev/null || date -d '3 hours ago' +%Y%m%d%
 o=$(COST_ROUTING_DISPATCH_TTL=0 dg PreToolUse z89 grunt t2)
 echo "$o" | grep -q '"deny"' && gok "a limit of 0 never drops a marker" || gbad "limit 0 dropped a marker"
 
-# Definitions are looked up in the project, the personal folder and the plugin.
-PJ=$(mktemp -d); mkdir -p "$PJ/proj/.claude/agents/team" "$PJ/home/agents"
-printf -- '---\nname: projwriter\ntools: Read, Edit\n---\n' > "$PJ/proj/.claude/agents/team/pw.md"
-printf -- '---\nname: homewriter\ntools: Read, Write\n---\n' > "$PJ/home/agents/hw.md"
-printf -- '---\nname: both\ntools: Read\n---\n' > "$PJ/proj/.claude/agents/both.md"
-printf -- '---\nname: both\ntools: Read, Edit\n---\n' > "$PJ/home/agents/both.md"
-real() { o=$(COST_ROUTING_AGENT_DIR= CLAUDE_PROJECT_DIR="$PJ/proj" CLAUDE_CONFIG_DIR="$PJ/home" COST_ROUTING_DATA="$COST_ROUTING_DATA" dg PreToolUse "$1" "$2" r1)
-         COST_ROUTING_AGENT_DIR= CLAUDE_PROJECT_DIR="$PJ/proj" CLAUDE_CONFIG_DIR="$PJ/home" COST_ROUTING_DATA="$COST_ROUTING_DATA" dg PreToolUse "$1" "$2" r2; }
-real z90 projwriter | grep -q '"deny"' && gok "a project agent is found" || gbad "project agent not found"
-real z91 homewriter | grep -q '"deny"' && gok "a personal agent is found" || gbad "personal agent not found"
-real z92 both | grep -q '"deny"' && gok "a read-only project agent does not hide a personal editor of the same name" || gbad "project definition hid the personal editor"
-real z93 cost-routing:builder | grep -q '"deny"' && gok "a plugin agent is found from the plugin folder" || gbad "plugin agent not found"
-[ -z "$(real z94 cost-routing:scout)" ] && gok "a read-only plugin agent is let through" || gbad "plugin scout blocked"
-real q13 Cost-Routing:builder | grep -q '"deny"' && gok "the plugin prefix is matched in any case" || gbad "Cost-Routing:builder not found"
-real q14 builder | grep -q '"deny"' && gok "a plugin agent is found by its bare name" || gbad "bare plugin agent name not found"
-[ -z "$(real z95 cost-routing:projwriter)" ] && gok "a plugin-prefixed name is not looked up in the project" || gbad "plugin prefix searched the project"
-[ -z "$(real z96 otherplugin:projwriter)" ] && gok "another plugin's agent is let through" || gbad "other plugin's agent blocked"
-rm -rf "$PJ"
-
-# Every agent this plugin ships is read as intended.
-for a in scout architect oracle; do [ -z "$(real "zs$a" "cost-routing:$a")" ] && gok "$a is read-only" || gbad "$a is blocked as an editor"; done
-[ -z "$(real zsdigest cost-routing:digest)" ] && gok "digest is parallel" || gbad "digest is blocked"
-for a in grunt builder; do real "zs$a" "cost-routing:$a" | grep -q '"deny"' && gok "$a is an editor" || gbad "$a is not guarded"; done
-rm -rf "$AD"
 
 # Manifests are read strictly, and one that cannot be read exactly does not unlock.
 m_denies() { mf "$1" "$2" | grep -q '"deny"' && gok "manifest refused: $3" || gbad "manifest accepted: $3"; }
