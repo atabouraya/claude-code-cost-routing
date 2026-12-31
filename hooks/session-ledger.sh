@@ -19,9 +19,9 @@ if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
   # The last entry that carries real usage. Read line by line so that a cut-off or odd
   # line is skipped, not fatal; entries with no tokens (placeholders) are skipped too.
   FINAL=$(tail -n 400 "$TRANSCRIPT" 2>/dev/null \
-    | jq -Rr 'fromjson? | select(type == "object") | .message? | select(type == "object") | .usage?
+    | jq -Rr 'def n: if type == "number" and . >= 0 and . < 1e15 then floor else 0 end; fromjson? | select(type == "object") | .message? | select(type == "object") | .usage?
               | select(type == "object")
-              | ((.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0))
+              | ((.input_tokens | n) + (.cache_creation_input_tokens | n) + (.cache_read_input_tokens | n))
               | select(. > 0)' 2>/dev/null | tail -n 1) || FINAL=0
 fi
 case "$FINAL" in ''|*[!0-9]*) FINAL=0 ;; esac

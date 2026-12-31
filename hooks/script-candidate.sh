@@ -36,6 +36,20 @@ TOOL=$(printf '%s' "$IN" | jq -r '.tool_name // empty' 2>/dev/null) || exit 0
 [ "$TOOL" = "Bash" ] || exit 0
 CMD=$(printf '%s' "$IN" | jq -r '.tool_input.command // empty' 2>/dev/null) || exit 0
 [ -z "$CMD" ] && exit 0
+case "$AT" in ''|*[!0-9]*) AT=3 ;; esac
+case "$AGAIN" in ''|*[!0-9]*) AGAIN=10 ;; esac
+case "$MAXLINES" in ''|*[!0-9]*) MAXLINES=20000 ;; esac
+[ "${#AT}" -gt 9 ] && AT=3; [ "${#AGAIN}" -gt 9 ] && AGAIN=10; [ "${#MAXLINES}" -gt 9 ] && MAXLINES=20000
+
+# Blank lines and comment lines before the command are not the command.
+NL='
+'
+while :; do
+  FIRST=${CMD%%"$NL"*}
+  [ "$FIRST" = "$CMD" ] && break
+  case "$FIRST" in *[![:space:]]*) [[ "$FIRST" =~ ^[[:space:]]*# ]] || break ;; esac
+  CMD=${CMD#*"$NL"}
+done
 
 # Already scripted, or one of ours: there is nothing left to suggest.
 case "$CMD" in
@@ -53,7 +67,7 @@ esac
 # The simplified command, which is hashed for the fingerprint and never written, keeps:
 #   - the command word of each command (its base name, if it looks like a name)
 #   - NAME= for an assignment placed before the command word
-#   - one subcommand, for well-known tools, if it is in the fixed list below
+#   - one subcommand, for well-known tools, if it is in shape-words.txt
 #   - --long-flag names, and the first letter of a -short flag
 # Every other word becomes the placeholder A.
 WORDS="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/shape-words.txt"
@@ -106,7 +120,7 @@ PAIR=$(printf '%s' "$CMD" | LC_ALL=C head -c 4000 | LC_ALL=C awk -v words="$WORD
   function lab_emit(x) {
     if (!(x in progs) && !(x in subs) && x !~ /^[;|&]+$/) x = "_"
     if (x == "_" && lablast == "_") return
-    if (length(lab) > 160) return
+    if (length(lab) + length(x) > 160) return
     lab = lab (lab == "" ? "" : " ") x; lablast = x
   }
   BEGIN {
@@ -205,7 +219,15 @@ case "$HASH" in *[!0-9a-f]*) HASH="" ;; esac
 [ -z "$HASH" ] && exit 0
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0
-printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$HASH" "$LABEL" >> "$LOG" 2>/dev/null || exit 0
+# Adding the line and counting happen under a lock, so that the same command run
+# several times at once is counted 1, 2, 3 and not 3, 3, 3.
+LK="$LOG.lock"; GOT=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if ( set -o noclobber; : > "$LK" ) 2>/dev/null; then GOT=1; break; fi
+  sleep 0.05
+done
+[ "$GOT" = 1 ] || find "$LK" -maxdepth 0 -type f -mmin +1 -delete 2>/dev/null
+printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$HASH" "$LABEL" >> "$LOG" 2>/dev/null || { [ "$GOT" = 1 ] && rm -f "$LK"; exit 0; }
 chmod 600 "$LOG" 2>/dev/null
 
 N=$(cut -f2 "$LOG" 2>/dev/null | grep -cx -- "$HASH" 2>/dev/null) || N=0
@@ -215,6 +237,8 @@ LINES=$(wc -l < "$LOG" 2>/dev/null || echo 0)
 if [ "$LINES" -gt "$MAXLINES" ] 2>/dev/null; then
   tail -n "$((MAXLINES / 2))" "$LOG" > "$LOG.rot" 2>/dev/null && mv "$LOG.rot" "$LOG" 2>/dev/null
 fi
+
+[ "$GOT" = 1 ] && rm -f "$LK" 2>/dev/null
 
 if [ "$N" -eq "$AT" ] || [ "$N" -eq "$AGAIN" ]; then
   jq -cn --arg s "$LABEL" --arg h "$HASH" --arg n "$N" \

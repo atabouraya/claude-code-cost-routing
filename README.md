@@ -169,7 +169,7 @@ It is on the path inside Claude's own shell, not in your terminal. Ask Claude to
 | Command | Shows |
 |---|---|
 | `ctx-usage` | The 15 sessions with the most tokens, across all projects |
-| `ctx-usage <part of a project name>` | The sessions of matching projects |
+| `ctx-usage <part of a project name>` | The top 15 sessions of matching projects |
 | `ctx-usage --file <transcript.jsonl>` | One session, its workers, and how its context grew |
 | `ctx-usage --ledger` | Recent lines of the session ledger |
 | `ctx-usage --shapes` | The command shapes that repeat most |
@@ -182,7 +182,7 @@ Everything the plugin writes lives under one directory:
 
 | Path | Contents |
 |---|---|
-| `telemetry/shapes-v2.tsv` | One line per shell command Claude runs, except navigation and very short ones: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`, the separators `;` `\|` `&`, and `_` for any other command. The command text, its arguments and its flags are not stored. Trimmed at 20,000 lines |
+| `telemetry/shapes-v2.tsv` | One line per shell command Claude runs, except navigation, very short ones, and ones that mention `.claude/scripts/` or `ctx-usage`: the time, a 12-digit fingerprint of the simplified command, and a label. The label can only contain command names and subcommands listed in `hooks/shape-words.txt`, the separators `;` `\|` `&`, and `_` for any other command. The command text, its arguments and its flags are not stored. Trimmed at 20,000 lines |
 | `telemetry/budget.jsonl` | One line per finished session: time, session id, the folder it ran in, final context size and transcript size. Never trimmed |
 | `state/dispatch/` | In-flight worker markers and ownership manifests |
 
@@ -192,8 +192,8 @@ Everything the plugin writes lives under one directory:
 |---|---|
 | `COST_ROUTING_DATA` | Data directory |
 | `COST_ROUTING_DISPATCH_OFF` | Set to turn the one-writer guard off |
-| `COST_ROUTING_DISPATCH_TTL` | Seconds before the slot of a dispatch that never reported back is freed (default 1800) |
-| `COST_ROUTING_WORKER_TTL` | Seconds before the slot of a started worker that never reported stopping is freed (default 14400) |
+| `COST_ROUTING_DISPATCH_TTL` | Seconds, rounded up to whole minutes, before the slot of a dispatch that never reported back is freed (default 1800) |
+| `COST_ROUTING_WORKER_TTL` | Seconds, rounded up to whole minutes, before the slot of a started worker that never reported stopping is freed (default 14400) |
 | `COST_ROUTING_SHAPE_OFF` | Set to turn the script-it nudge off |
 | `COST_ROUTING_SHAPE_PRINT` | Set to make the hook print how it simplifies a command and store nothing (for debugging) |
 | `COST_ROUTING_SHAPE_AT` | Repeats before the nudge (default 3) |
@@ -205,27 +205,33 @@ Everything the plugin writes lives under one directory:
   [agents/oracle.md](agents/oracle.md) or leave the worker unused.
 - The one-writer guard looks for an agent's definition in your project's
   `.claude/agents`, your personal agents folder and this plugin, in any subfolder,
-  following links. A file counts as a definition of the agent if its file name or any
-  `name:` line in it matches, without regard to case. If several match, the agent is an
-  editor when any of them is. The built-in general-purpose agent is an editor. The
-  guard cannot see another plugin's agents, so it lets those through, along with any
-  agent it finds no definition for.
-- The guard accepts only exact forms as proof that an agent cannot edit: `tools`
-  written on one line, in brackets on one line, or as a list, where every tool is one
-  it knows not to edit files or is an MCP tool; or no `tools` at all and
-  `disallowedTools` naming `Edit`, `Write` and `NotebookEdit`. The keys must be spelled
-  exactly so. Anything else, including a tool it does not know, makes the agent an
-  editor. The cost of that is an occasional block that a manifest lifts. `concurrency:
-  parallel` lets an agent through whatever its tools.
+  following links. A file counts as a definition of the agent if its file name or a
+  `name:` line in it matches, without regard to case, spaces, `-` and `_`. If several
+  match, the agent is an editor when any of them is. A definition whose own name the
+  guard cannot read for certain counts for every agent, and so does a folder it cannot
+  list in full or that holds more than 500 definitions. The built-in general-purpose
+  agent is an editor. The guard cannot see another plugin's agents, so it lets those
+  through, along with any agent it finds no definition for.
+- The guard accepts only one exact form as proof that an agent cannot edit. Every line
+  of the definition's header must be `key: value` on one line, with a plain value or
+  one in a single pair of quotes: no comments, no values that run over several lines.
+  `tools` must be written on one line, in brackets on one line, or as a list, and every
+  tool must be one the guard knows not to edit files, or an MCP tool. Or there is no
+  `tools`, and `disallowedTools` names `Edit`, `Write` and `NotebookEdit` with no
+  pattern. The keys must be spelled exactly so. Anything else, including a tool the
+  guard does not know, makes the agent an editor. Many hand-written agents will not be
+  in this form; the cost is a block that a manifest lifts. `concurrency: parallel` in a
+  definition of that form lets an agent through whatever its tools.
 - A worker dispatched with its own worktree is not blocked and does not block others.
-- The manifest is accepted only in an exact form: one line per worker, starting with
-  the worker's name, then the files or folders it owns as paths relative to the
-  project, separated by spaces. Paths may use letters, digits and `. _ / @ + -` only.
-  Any other line, an absolute path, a path with `..`, a pattern, a quoted path, or more
-  than 500 paths makes the guard refuse the manifest. It is also refused when one path
-  is given to two lines, or a folder to one line and a file inside it to another;
-  paths are compared without regard to case. A refused manifest does not unlock the
-  guard. Files whose names need other characters cannot be listed; list their folder.
+- The manifest is accepted only in an exact form: one line per task, starting with the
+  worker's name and a colon, then the files or folders it owns as paths relative to
+  the project, separated by spaces, for example `builder: src/api lib/util.ts`. Paths
+  may use letters, digits and `. _ / @ + -` only. Any other line, an absolute path, a
+  path with `..`, a pattern, a quoted path, or more than 500 paths makes the guard
+  refuse the manifest. It is also refused when one path is given to two lines, or a
+  folder to one line and a file inside it to another; paths are compared without
+  regard to case. A refused manifest does not unlock the guard. Files whose names need
+  other characters cannot be listed; list their folder.
 - The guard checks the ownership you declare, not what workers do. It cannot see which
   files a worker goes on to edit, and it does not check that the worker being dispatched
   is one the manifest names. Once a valid manifest exists, the guard stays open for the
@@ -234,14 +240,15 @@ Everything the plugin writes lives under one directory:
   message is not counted again. A dispatch whose permission prompt you decline keeps its
   slot for up to 30 minutes (`COST_ROUTING_DISPATCH_TTL`). A background worker that is
   killed without reporting that it stopped keeps its slot for up to 4 hours
-  (`COST_ROUTING_WORKER_TTL`), and a worker that really runs longer than that stops
+  (`COST_ROUTING_WORKER_TTL`), as does one whose launch report the guard does not
+  recognise, and a worker that really runs longer than that stops
   being counted. To clear a slot by hand, delete the session's folder under
   `state/dispatch`.
 - A block from the one-writer guard is displayed by Claude Code as a "hook error". That
   is the block working, not a crash; the message after it says what to do.
 - The script note groups commands coarsely: by command names and flag names, not by
-  argument values or how many there are. It reads the first line of a command
-  only, ignores very short commands such as `jq -c '.' file`, and can group two
+  argument values or how many there are. It reads a command up to its first
+  line break outside quotes, after any leading comment lines, ignores very short commands such as `jq -c '.' file`, and can group two
   unusual commands together or apart when their shell syntax is beyond its scanner.
 - The command log stores a fingerprint, which is twelve hex digits of a hash of the
   simplified command. It cannot be read back, but someone who can read the log and can
