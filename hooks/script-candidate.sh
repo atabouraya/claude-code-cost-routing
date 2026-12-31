@@ -40,6 +40,7 @@ case "$AT" in ''|*[!0-9]*) AT=3 ;; esac
 case "$AGAIN" in ''|*[!0-9]*) AGAIN=10 ;; esac
 case "$MAXLINES" in ''|*[!0-9]*) MAXLINES=20000 ;; esac
 [ "${#AT}" -gt 9 ] && AT=3; [ "${#AGAIN}" -gt 9 ] && AGAIN=10; [ "${#MAXLINES}" -gt 9 ] && MAXLINES=20000
+AT=$((10#$AT)); AGAIN=$((10#$AGAIN)); MAXLINES=$((10#$MAXLINES))   # a leading 0 is not octal
 
 # Blank lines and comment lines before the command are not the command.
 NL='

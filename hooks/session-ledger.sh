@@ -1,8 +1,8 @@
 #!/bin/bash
 # SessionEnd — one light ledger line per session.
 #
-# Deliberately cheap: records the final context size from the tail of the transcript
-# rather than walking it. Full accounting is `ctx-usage`, run on demand.
+# Deliberately cheap: records the final context size from the tail of the transcript,
+# and walks the whole transcript only when the tail holds no usage. Full accounting is `ctx-usage`, run on demand.
 set -uo pipefail
 umask 077
 
@@ -18,11 +18,15 @@ if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
   SIZE=$(wc -c < "$TRANSCRIPT" 2>/dev/null | tr -d ' ')
   # The last entry that carries real usage. Read line by line so that a cut-off or odd
   # line is skipped, not fatal; entries with no tokens (placeholders) are skipped too.
-  FINAL=$(tail -n 400 "$TRANSCRIPT" 2>/dev/null \
-    | jq -Rr 'def n: if type == "number" and . >= 0 and . < 1e15 then floor else 0 end; fromjson? | select(type == "object") | .message? | select(type == "object") | .usage?
+  last_usage() {
+    jq -Rr 'def n: if type == "number" and . >= 0 and . < 1e12 then floor else 0 end; fromjson? | select(type == "object") | .message? | select(type == "object") | .usage?
               | select(type == "object")
               | ((.input_tokens | n) + (.cache_creation_input_tokens | n) + (.cache_read_input_tokens | n))
-              | select(. > 0)' 2>/dev/null | tail -n 1) || FINAL=0
+              | select(. > 0)' 2>/dev/null | tail -n 1
+  }
+  FINAL=$(tail -n 400 "$TRANSCRIPT" 2>/dev/null | last_usage) || FINAL=0
+  # A long run of lines with no usage at the end: read the whole transcript instead.
+  [ -n "$FINAL" ] || FINAL=$(last_usage < "$TRANSCRIPT") || FINAL=0
 fi
 case "$FINAL" in ''|*[!0-9]*) FINAL=0 ;; esac
 
