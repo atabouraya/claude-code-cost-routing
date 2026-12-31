@@ -6,6 +6,8 @@ H="$ROOT/hooks"
 export COST_ROUTING_DATA=$(mktemp -d)
 export CLAUDE_PLUGIN_ROOT="$ROOT"
 export COST_ROUTING_AGENT_DIR="$ROOT/agents"
+# Never the developer's own agents, projects or settings.
+export CLAUDE_CONFIG_DIR=$(mktemp -d) CLAUDE_PROJECT_DIR=$(mktemp -d)
 trap 'rm -rf "$COST_ROUTING_DATA"' EXIT
 pass=0; fail=0
 
@@ -190,19 +192,19 @@ touch -t "$(date -v-5H +%Y%m%d%H%M 2>/dev/null || date -d '5 hours ago' +%Y%m%d%
 o=$(dg PreToolUse y8 grunt w3)
 [ -z "$o" ] && gok "a worker marker older than the worker limit is dropped" || gbad "ancient worker marker kept: $o"
 o=$(dg PreToolUse y9 builder q1)
-touch -t "$(date -v-45M +%Y%m%d%H%M 2>/dev/null || date -d '45 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y9/q1"
+touch -t "$(date -v-45M +%Y%m%d%H%M 2>/dev/null || date -d '45 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y9/t-q1"
 o=$(dg PreToolUse y9 grunt q2)
 [ -z "$o" ] && gok "a dispatch that never reported back frees its slot after 30 minutes" || gbad "dead dispatch kept: $o"
 o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10 builder q1); o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10 grunt q2)
 echo "$o" | grep -q '"deny"' && gok "a limit under a minute keeps a fresh marker" || gbad "small limit dropped a fresh marker"
 # A started worker's age counts from its launch, not from the dispatch.
 o=$(dg PreToolUse y10b builder v1)
-touch -t "$(date -v-20M +%Y%m%d%H%M 2>/dev/null || date -d '20 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y10b/v1"
+touch -t "$(date -v-20M +%Y%m%d%H%M 2>/dev/null || date -d '20 minutes ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/y10b/t-v1"
 o=$(COST_ROUTING_WORKER_TTL=600 dg PostToolUse y10b builder v1 ',"tool_response":{"status":"async_launched","agentId":"wk2"}')
 o=$(COST_ROUTING_WORKER_TTL=600 dg PreToolUse y10b grunt v2)
 echo "$o" | grep -q '"deny"' && gok "a worker's age counts from its launch" || gbad "worker marker kept the dispatch's age: $o"
 o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10c builder u1)
-touch -t "$(date -v-20S +%Y%m%d%H%M.%S 2>/dev/null || date -d '20 seconds ago' +%Y%m%d%H%M.%S)" "$COST_ROUTING_DATA/state/dispatch/y10c/u1"
+touch -t "$(date -v-20S +%Y%m%d%H%M.%S 2>/dev/null || date -d '20 seconds ago' +%Y%m%d%H%M.%S)" "$COST_ROUTING_DATA/state/dispatch/y10c/t-u1"
 o=$(COST_ROUTING_DISPATCH_TTL=59 dg PreToolUse y10c grunt u2)
 echo "$o" | grep -q '"deny"' && gok "a limit under a minute keeps a 20-second-old marker" || gbad "small limit dropped a 20-second-old marker"
 o=$(dg PreToolUse y11 builder z1)
@@ -438,7 +440,7 @@ echo "$o" | grep -q '"deny"' && gok "and it does not free the slot for the other
 o=$(dg PreToolUse z88 claude c1); o=$(dg PreToolUse z88 General-Purpose c2)
 echo "$o" | grep -q '"deny"' && gok "the built-in agents count as editors, in any case" || gbad "built-in agents not guarded: $o"
 o=$(COST_ROUTING_DISPATCH_TTL=0 dg PreToolUse z89 builder t1)
-touch -t "$(date -v-3H +%Y%m%d%H%M 2>/dev/null || date -d '3 hours ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/z89/t1"
+touch -t "$(date -v-3H +%Y%m%d%H%M 2>/dev/null || date -d '3 hours ago' +%Y%m%d%H%M)" "$COST_ROUTING_DATA/state/dispatch/z89/t-t1"
 o=$(COST_ROUTING_DISPATCH_TTL=0 dg PreToolUse z89 grunt t2)
 echo "$o" | grep -q '"deny"' && gok "a limit of 0 never drops a marker" || gbad "limit 0 dropped a marker"
 
@@ -552,7 +554,7 @@ done
 SD="$COST_ROUTING_DATA/state/dispatch"
 o=$(dg PreToolUse zl1 builder k1); : > "$SD/zl1.lock"
 ( dg PostToolUse zl1 builder k1 ',"tool_response":{"status":"async_launched","agentId":"lw"}' ) & sleep 0.4
-[ -f "$SD/zl1/k1" ] && [ ! -f "$SD/zl1/a-lw" ] && gok "a launch report waits for the lock" || gbad "launch report did not wait for the lock"
+[ -f "$SD/zl1/t-k1" ] && [ ! -f "$SD/zl1/a-lw" ] && gok "a launch report waits for the lock" || gbad "launch report did not wait for the lock"
 rm -f "$SD/zl1.lock"; wait
 [ -f "$SD/zl1/a-lw" ] && gok "and carries on once it is free" || gbad "launch report lost after the lock was freed"
 : > "$SD/zl1.lock"
@@ -566,7 +568,7 @@ held() { o=$(dg PreToolUse "$1" builder k1); o=$(dg PostToolUse "$1" builder k1 
 held zp1 ',"tool_response":{"status":"teammate_spawned","agent_id":"bob@team"}' && gok "an unknown launch status keeps the slot" || gbad "unknown launch status freed the slot"
 held zp2 ',"tool_response":{"status":"async_launched"}' && gok "a launch with no worker id keeps the slot" || gbad "launch with no id freed the slot"
 held zp3 ',"tool_response":{"status":"async_launched","agentId":"bob@team"}' && gok "a launch with an odd worker id keeps the slot" || gbad "launch with an odd id freed the slot"
-[ -f "$SD/zp3/k1" ] && gok "and an odd worker id is never used as a file name" || gbad "marker renamed after an odd id"
+[ -f "$SD/zp3/t-k1" ] && gok "and an odd worker id is never used as a file name" || gbad "marker renamed after an odd id"
 held zp4 ',"tool_response":"launched"' && gok "a launch report that is plain text keeps the slot" || gbad "text launch report freed the slot"
 held zp5 ',"tool_response":{"status":"async_launched","agent_id":"w5"}' && gok "the other spelling of the worker id is read" || gbad "agent_id spelling not read"
 [ -f "$SD/zp5/a-w5" ] && gok "and the marker is kept under that id" || gbad "marker not renamed for agent_id"
@@ -584,22 +586,47 @@ mkdir -p "$SD/zp9/d-x"; printf '{"hook_event_name":"SubagentStop","session_id":"
 [ ! -e "$SD/zp-escaped" ] && gok "a crafted worker id writes nothing outside the session" || gbad "crafted worker id escaped"
 # Time limits.
 old() { touch -t "$(date -v-"$2"M +%Y%m%d%H%M 2>/dev/null || date -d "$2 minutes ago" +%Y%m%d%H%M)" "$1"; }
-o=$(COST_ROUTING_DISPATCH_TTL=119 dg PreToolUse zt1 builder k1); touch -t "$(date -v-70S +%Y%m%d%H%M.%S 2>/dev/null || date -d '70 seconds ago' +%Y%m%d%H%M.%S)" "$SD/zt1/k1"
+o=$(COST_ROUTING_DISPATCH_TTL=119 dg PreToolUse zt1 builder k1); touch -t "$(date -v-70S +%Y%m%d%H%M.%S 2>/dev/null || date -d '70 seconds ago' +%Y%m%d%H%M.%S)" "$SD/zt1/t-k1"
 COST_ROUTING_DISPATCH_TTL=119 dg PreToolUse zt1 grunt k2 | grep -q '"deny"' && gok "a limit of 119 seconds is not cut to one minute" || gbad "limit rounded down"
-o=$(dg PreToolUse zt2 builder k1); old "$SD/zt2/k1" 120
+o=$(dg PreToolUse zt2 builder k1); old "$SD/zt2/t-k1" 120
 e=$(COST_ROUTING_DISPATCH_TTL=0900 dg PreToolUse zt2 grunt k2 2>&1)
 [ -z "$e" ] && gok "a limit written with a leading 0 is read as a plain number" || gbad "leading-0 limit: $e"
-o=$(dg PreToolUse zt3 builder k1); old "$SD/zt3/k1" 20
+o=$(dg PreToolUse zt3 builder k1); old "$SD/zt3/t-k1" 20
 e=$(COST_ROUTING_DISPATCH_TTL=abc dg PreToolUse zt3 grunt k2 2>&1)
 echo "$e" | grep -q '"deny"' && ! echo "$e" | grep -qi 'integer expression\|too great' && gok "a limit that is not a number falls back to the default" || gbad "bad limit: $e"
 o=$(dg PreToolUse zt4 builder k1); o=$(dg PostToolUse zt4 builder k1 ',"tool_response":{"status":"async_launched","agentId":"w4"}'); old "$SD/zt4/a-w4" 120
 dg PreToolUse zt4 grunt k2 | grep -q '"deny"' && gok "a launched worker is still counted after two hours" || gbad "launched worker dropped before its limit"
-rm -f "$SD/zt4/k2"; old "$SD/zt4/a-w4" 300
+rm -f "$SD/zt4/t-k2"; old "$SD/zt4/a-w4" 300
 [ -z "$(dg PreToolUse zt4 grunt k3)" ] && gok "and dropped after its four-hour limit" || gbad "launched worker never dropped"
 # A lock left behind by a crash is cleared.
 mkdir -p "$SD"; : > "$SD/zt5.lock"; old "$SD/zt5.lock" 5
 o=$(dg PreToolUse zt5 builder k1)
 [ ! -e "$SD/zt5.lock" ] && gok "a stale lock is cleared" || gbad "stale lock left in place"
+# Found by the sixth review.
+o=$(dg PreToolUse zr1 builder k1); old "$SD/zr1/t-k1" 31
+o=$(dg PostToolUse zr1 builder k1 ',"tool_response":{"status":"async_launched","agentId":"w1"}')
+[ -f "$SD/zr1/a-w1" ] && gok "a launch reported after the time limit is still recorded" || gbad "late launch report lost its marker"
+dg PreToolUse zr1 grunt k2 | grep -q '"deny"' && gok "and it still holds the slot" || gbad "late-launched worker not counted"
+o=$(dg PreToolUse zr2 builder d-1)
+dg PreToolUse zr2 grunt k2 | grep -q '"deny"' && gok "a dispatch id that looks like a stop note is still counted" || gbad "d- dispatch id not counted"
+o=$(dg PreToolUse zr3 builder a-1); o=$(dg PreToolUse zr3 grunt k2); old "$SD/zr3/t-a-1" 45
+[ -z "$(dg PreToolUse zr3 grunt k3)" ] && gok "a dispatch id that looks like a worker marker expires like any dispatch" || gbad "a- dispatch id kept for the worker limit"
+o=$(dg PreToolUse zr4 builder k1)
+dg PreToolUse zr4 grunt '' | grep -q '"deny"' && gok "a second editor with no dispatch id is refused" || gbad "id-less second editor allowed"
+dg PreToolUse zr4 grunt 'x/y' | grep -q '"deny"' && gok "a second editor with an odd dispatch id is refused" || gbad "odd-id second editor allowed"
+[ -z "$(dg PreToolUse zr5 builder '')" ] && gok "a first editor with no dispatch id is allowed" || gbad "id-less first editor refused"
+mkdir -p "$SD/zr6"; : > "$COST_ROUTING_DATA/state/victim6"
+o=$(dg PostToolUseFailure zr6 builder '../../victim6'); o=$(dg PostToolUse zr6 builder '../../victim6' ',"tool_response":{"status":"completed"}')
+[ -f "$COST_ROUTING_DATA/state/victim6" ] && gok "a crafted dispatch id removes nothing outside the session" || gbad "crafted dispatch id deleted a file"
+o=$(dg PreToolUse zr7 builder k1); : > "$SD/zr7.lock"
+o=$(dg PreToolUse zr7 grunt k2)
+[ -f "$SD/zr7.lock" ] && gok "a lock held by someone else is not removed" || gbad "another holder's lock removed"
+rm -f "$SD/zr7.lock"
+o=$(dg PreToolUse zr8 builder k1); : > "$SD/zr8/d-w8"; old "$SD/zr8/d-w8" 5
+o=$(dg PostToolUse zr8 builder k1 ',"tool_response":{"status":"async_launched","agentId":"w8"}')
+[ -f "$SD/zr8/a-w8" ] && gok "a stop note five minutes old is not honoured" || gbad "old stop note freed the slot"
+o=$(dg PreToolUse zr9 builder k1); old "$SD/zr9/t-k1" 40
+[ -z "$(COST_ROUTING_DISPATCH_TTL=99999999999 dg PreToolUse zr9 grunt k2)" ] && gok "an absurdly long limit falls back to the default" || gbad "over-long limit accepted"
 
 # hooks.json must register every event the guard relies on.
 hj="$ROOT/hooks/hooks.json"
@@ -609,7 +636,10 @@ for ev in PreToolUse PostToolUse PostToolUseFailure SubagentStop; do
 done
 jq -e '.hooks.PostToolUse | map(select(.matcher == "Bash") | .hooks[].command) | join(" ") | test("script-candidate.sh")' "$hj" >/dev/null 2>&1 && gok "hooks.json runs the script note on Bash" || gbad "script note not registered"
 jq -e '.hooks.SessionEnd | map(.hooks[].command) | join(" ") | test("session-ledger.sh")' "$hj" >/dev/null 2>&1 && gok "hooks.json runs the ledger on SessionEnd" || gbad "ledger not registered"
-jq -e '[.hooks.PreToolUse[], .hooks.PostToolUseFailure[]] | all(.matcher == "^(Agent|Task)$")' "$hj" >/dev/null 2>&1 && gok "the guard is matched to the Agent and Task tools" || gbad "guard matcher changed"
+for ev in PreToolUse PostToolUse PostToolUseFailure; do
+  jq -e --arg e "$ev" '.hooks[$e] | map(select(.hooks[].command | test("dispatch-guard.sh"))) | length == 1 and all(.matcher == "^(Agent|Task)$")' "$hj" >/dev/null 2>&1 \
+    && gok "on $ev the guard is matched to the Agent and Task tools" || gbad "guard matcher changed on $ev"
+done
 
 # The session ledger's final context.
 LD=$(mktemp -d)
@@ -625,6 +655,8 @@ urow a '"150000"' > "$LD/t3b.jsonl"
 [ "$(fin f3b "$LD/t3b.jsonl")" = 5 ] && gok "a token count written as text counts as 0" || gbad "text token count was used"
 urow a -100 > "$LD/t3c.jsonl"
 [ "$(fin f3c "$LD/t3c.jsonl")" = 5 ] && gok "a negative token count counts as 0" || gbad "negative token count was used"
+{ urow a 150000; i=0; while [ $i -lt 401 ]; do echo '{"type":"note"}'; i=$((i+1)); done; } > "$LD/t3d.jsonl"
+[ "$(fin f3d "$LD/t3d.jsonl")" = 150005 ] && gok "final context is found even 400 lines from the end" || gbad "usage far from the end was missed"
 { urow a 150000; for k in $(seq 1 90); do echo '{"type":"note"}'; done; } > "$LD/t4.jsonl"
 [ "$(fin f4 "$LD/t4.jsonl")" = 150005 ] && gok "final context is found behind 90 trailing lines" || gbad "trailing lines hid the final context"
 [ "$(fin f5 "$LD/missing.jsonl")" = 0 ] && gok "a missing transcript records 0" || gbad "missing transcript"
@@ -808,6 +840,11 @@ eql 'mytool --flag x && ./bin/other y; python3 -c "p"' '_ && _ ; python3' "any o
 eql 'git frobnicate --x; docker secretsub y' 'git ; docker' "an unlisted subcommand is not written"
 LX=$(newlog); chmod 644 "$LX"; mkjson 'git status' | COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" >/dev/null
 [ "$(ls -l "$LX" | cut -c1-10)" = "-rw-------" ] && ok "a log that others could read is closed to them" || bad "log left readable: $(ls -l "$LX" | cut -c1-10)"
+LX=$(newlog); e=$(mkjson 'git status' | COST_ROUTING_SHAPE_MAXLINES=08 COST_ROUTING_SHAPE_AT=03 COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" 2>&1 >/dev/null)
+[ -z "$e" ] && ok "limits written with a leading 0 are plain numbers" || bad "leading-0 limit: $e"
+LX=$(newlog); : > "$LX.lock"; touch -t "$(date -v-5M +%Y%m%d%H%M 2>/dev/null || date -d '5 minutes ago' +%Y%m%d%H%M)" "$LX.lock"
+mkjson 'git status' | COST_ROUTING_SHAPE_LOG="$LX" "$H/script-candidate.sh" >/dev/null
+[ ! -e "$LX.lock" ] && ok "a stale log lock is cleared" || bad "stale log lock left in place"
 
 eqs() { got=$(shape "$1"); [ "$got" = "$2" ] && ok "shape: $3" || bad "shape: $3: got [$got], want [$2]"; }
 eqs "$(printf 'gradle build --offline\ngit status --short')" 'gradle build --offline' "only the first line is read"
@@ -954,6 +991,29 @@ echo "$out" | grep -qE '^workers +: 300K ' && ok "worker transcripts ending mid-
 row z1 0 0 0 > "$TD/zero.jsonl"
 out=$("$U" --file "$TD/zero.jsonl" 2>&1)
 echo "$out" | grep -qiE 'division|unbound|error' && bad "all-zero usage: $out" || ok "all-zero usage prints no error"
+i=1; while [ $i -le 20 ]; do row "d$i" 0 $((i*1000)) 0; i=$((i+1)); done > "$TD/twenty.jsonl"
+out=$("$U" --file "$TD/twenty.jsonl" 2>&1)
+echo "$out" | grep -qE '^avg ctx +: 10500 ' && ok "average context is the mean over responses" || bad "average: $(echo "$out" | grep 'avg ctx')"
+echo "$out" | grep -qE '^ +10% +1500 ' && echo "$out" | grep -qE '^ +100% +19500 ' && ok "each decile shows its mean" || bad "deciles: $(echo "$out" | grep '%  ')"
+{ printf '{"message":{"usage":{"input_tokens":7,"output_tokens":0}}}\n'; row row1 0 100 0; row r1 0 100 0; } > "$TD/noid.jsonl"
+out=$("$U" --file "$TD/noid.jsonl" 2>&1)
+echo "$out" | grep -qE '^requests +: 3$' && ok "a response with no id is not overwritten by one named like a row" || bad "id-less row lost: $(echo "$out" | grep requests)"
+i=0; while [ $i -lt 3500 ]; do row "h$i" 0 900000000000000 0; i=$((i+1)); done > "$TD/huge.jsonl"
+out=$("$U" --file "$TD/huge.jsonl" 2>&1)
+echo "$out" | grep -q -- '-[0-9]' && bad "huge counts wrapped: $(echo "$out" | grep TOTAL)" || ok "absurd token counts cannot wrap the total"
+row big 0 999600000 0 > "$TD/big.jsonl"
+"$U" --file "$TD/big.jsonl" 2>&1 | grep -qE '^cache_read *: 1\.00B ' && ok "just under a billion is shown as 1.00B, not 1000M" || bad "999.6M shown wrong"
+printf '2026-01-01T00:00:00Z\taaaaaaaaaaaa\tgit status\n%.0s' 1 2 3 > "$TD/shapes.tsv"; printf '2026-01-02T00:00:00Z\tbbbbbbbbbbbb\tgit log\n' >> "$TD/shapes.tsv"
+out=$(COST_ROUTING_SHAPE_LOG="$TD/shapes.tsv" "$U" --shapes 2>&1)
+echo "$out" | grep -qE '^ +3\* .*git status' && echo "$out" | grep -qE '^ +1  .*git log' && ok "only shapes past the threshold are starred" || bad "stars: $out"
+mkdir -p "$TD/led/telemetry"
+{ echo '{"ts":"2026-01-01T00:00:00Z","event":"session_end","final_context":1234,"transcript_bytes":4096,"cwd":"/w"}'
+  echo '{"ts":"2026-01-02T00:00:00Z","event":"session_end","final_context":"x","transcript_bytes":"y","cwd":"/v"}'; } > "$TD/led/telemetry/budget.jsonl"
+out=$(COST_ROUTING_DATA="$TD/led" PATH="$(dirname "$(command -v jq)"):/usr/bin:/bin" "$U" --ledger 2>&1)
+echo "$out" | grep -qE '^2026-01-01T00:00:00Z +1234 +4K +/w$' && echo "$out" | grep -qE '^2026-01-02T00:00:00Z +0 +0K +/v$' && ! echo "$out" | grep -qi 'error\|not found' && ok "the ledger table prints, odd values as 0" || bad "ledger table: $out"
+mkdir -p "$TD/cfg2/projects/-Users-bob-"; row e1 0 500 0 > "$TD/cfg2/projects/-Users-bob-/aaaa.jsonl"
+out=$(CLAUDE_CONFIG_DIR="$TD/cfg2" "$U" 2>&1)
+echo "$out" | grep -qE '^500 +-Users-bob- +1 ' && ! echo "$out" | grep -qi 'division' && ok "a project whose short name is empty keeps its full name" || bad "empty short name: $out"
 # The listing: OUT% is the main session's output over the main session's tokens.
 mkdir -p "$TD/cfg/projects/-Users-someone-proj/aaaa/subagents"
 row p1 0 900 100 > "$TD/cfg/projects/-Users-someone-proj/aaaa.jsonl"

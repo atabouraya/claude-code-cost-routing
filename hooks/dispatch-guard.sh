@@ -26,9 +26,10 @@
 #   PostToolUseFailure  the dispatch failed: drop its marker
 #
 # It fails OPEN, saying nothing, when it cannot do its own bookkeeping: bad JSON, a
-# missing state folder, an id that is not a plain id, a lock it cannot get. It does not
-# fail open on a definition or a manifest it cannot read: those count as an editor and
-# as no manifest.
+# missing state folder, a session id that is not a plain id, a lock it cannot get. A
+# dispatch whose own id is missing or not plain is still refused while another editor
+# is in flight, but cannot hold a slot itself. It does not fail open on a definition or
+# a manifest it cannot read: those count as an editor and as no manifest.
 #
 # Tune with: COST_ROUTING_DISPATCH_TTL, COST_ROUTING_WORKER_TTL, COST_ROUTING_DISPATCH_OFF
 set -uo pipefail
@@ -38,7 +39,8 @@ export LC_ALL=C
 [ -n "${COST_ROUTING_DISPATCH_OFF:-}" ] && exit 0
 
 # A marker for a dispatch that has not reported back is dropped after TTL seconds (a
-# stopped turn, a crash, a declined permission prompt). A marker for a worker that is
+# stopped turn, a crash, a declined permission prompt), which also means a foreground
+# worker that runs longer than TTL stops being counted. A marker for a worker that is
 # known to have started is kept for WORKER_TTL, since long work is normal and a marker
 # dropped early would let a second editor in beside a live one. Without any limit the
 # guard would wedge a session permanently on one lost event. 0 turns a limit off.
@@ -64,6 +66,9 @@ ISOLATION=$(printf '%s' "$IN" | jq -r '.tool_input.isolation? // ""' 2>/dev/null
 safe_id() { case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac; return 0; }
 safe_id "$SID" || exit 0
 safe_id "$TUID" || TUID=""
+# A dispatch's marker is t-<tool use id>, so it can never be taken for a worker's
+# marker (a-<id>) or a stop note (d-<id>).
+MARK=""; [ -n "$TUID" ] && MARK="t-$TUID"
 
 DIR="$DATA/state/dispatch/$SID"
 MANIFEST="$DATA/state/dispatch/$SID.manifest"
@@ -108,7 +113,9 @@ NESTED=$(printf '%s' "$IN" | jq -r '.agent_id // empty' 2>/dev/null) || exit 0
 # Drop markers left behind by dispatches that never reported back. A limit under one
 # limit is rounded up to whole minutes, because that is what `find` can test.
 mins() { echo $(( ($1 + 59) / 60 )); }
-[ "$TTL" -gt 0 ] && find "$DIR" -type f ! -name 'a-*' -mmin +"$(mins "$TTL")" -delete 2>/dev/null
+# The marker of the dispatch this very event is about is never dropped here: a launch
+# reported late must still be recorded.
+[ "$TTL" -gt 0 ] && find "$DIR" -type f ! -name 'a-*' ${MARK:+! -name "$MARK"} -mmin +"$(mins "$TTL")" -delete 2>/dev/null
 [ "$WORKER_TTL" -gt 0 ] && find "$DIR" -type f -name 'a-*' -mmin +"$(mins "$WORKER_TTL")" -delete 2>/dev/null
 
 if [ "$EVENT" = "PostToolUse" ]; then
@@ -122,12 +129,12 @@ if [ "$EVENT" = "PostToolUse" ]; then
   # worker arrive within moments of each other.
   NOTE=""; [ -n "$AID" ] && NOTE=$(find "$DIR/d-$AID" -maxdepth 0 -type f -mmin -2 2>/dev/null)
   if [ "$STATUS" = "async_launched" ] && [ -n "$NOTE" ]; then
-    rm -f "$DIR/$TUID" "$DIR/d-$AID" 2>/dev/null   # launched, and it already stopped
-  elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ -f "$DIR/$TUID" ]; then
+    rm -f "$DIR/$MARK" "$DIR/d-$AID" 2>/dev/null   # launched, and it already stopped
+  elif [ "$STATUS" = "async_launched" ] && [ -n "$AID" ] && [ -f "$DIR/$MARK" ]; then
     # Still running: hold it until SubagentStop. Its age counts from now.
-    mv -f "$DIR/$TUID" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null
+    mv -f "$DIR/$MARK" "$DIR/a-$AID" 2>/dev/null && touch "$DIR/a-$AID" 2>/dev/null
   elif [ "$STATUS" = "completed" ] || [ "$RTYPE" = "null" ]; then
-    rm -f "$DIR/$TUID" 2>/dev/null                 # it ran to the end in the foreground
+    rm -f "$DIR/$MARK" 2>/dev/null                 # it ran to the end in the foreground
     [ -n "$AID" ] && rm -f "$DIR/d-$AID" 2>/dev/null
   fi
   # Any other report (a status this hook does not know, a launch with no usable id)
@@ -138,7 +145,7 @@ fi
 if [ "$EVENT" != "PreToolUse" ]; then          # PostToolUseFailure and anything else
   [ -n "$TUID" ] || exit 0
   lock
-  rm -f "$DIR/$TUID" 2>/dev/null
+  rm -f "$DIR/$MARK" 2>/dev/null
   finish
 fi
 
@@ -310,8 +317,8 @@ case "$KINDS" in
   *) exit 0 ;;                                         # every definition is read-only or parallel
 esac
 
-[ -n "$TUID" ] || exit 0   # nothing to key a marker on
-
+# A dispatch with no usable id cannot hold a slot of its own, but it is still refused
+# below when another editor is in flight.
 lock
 
 # ---- the manifest ----------------------------------------------------------------------
@@ -365,11 +372,11 @@ elif [ -s "$MANIFEST" ]; then
   [ -n "$MOUT" ] || MOUT="bad it could not be read"
   MSTATE=${MOUT%% *}; MWHY=${MOUT#* }
   case "$MSTATE" in ok|dup|bad|absent) ;; *) MSTATE=bad; MWHY="it could not be read" ;; esac
-  [ "$MSTATE" = ok ] && { : > "$DIR/$TUID" 2>/dev/null; finish; }
+  [ "$MSTATE" = ok ] && { [ -n "$MARK" ] && : > "$DIR/$MARK" 2>/dev/null; finish; }
 fi
 
 # Markers of other dispatches. Notes (d-*) and this dispatch's own marker do not count.
-INFLIGHT=$(find "$DIR" -type f ! -name 'd-*' ! -name "$TUID" 2>/dev/null | wc -l | tr -d ' ')
+INFLIGHT=$(find "$DIR" -type f ! -name 'd-*' ${MARK:+! -name "$MARK"} 2>/dev/null | wc -l | tr -d ' ')
 case "$INFLIGHT" in ''|*[!0-9]*) finish ;; esac
 
 if [ "$INFLIGHT" -ge 1 ] && { [ "$MSTATE" = dup ] || [ "$MSTATE" = bad ]; }; then
@@ -390,5 +397,5 @@ if [ "$INFLIGHT" -ge 1 ]; then
   finish
 fi
 
-: > "$DIR/$TUID" 2>/dev/null
+[ -n "$MARK" ] && : > "$DIR/$MARK" 2>/dev/null
 finish
