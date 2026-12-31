@@ -86,8 +86,8 @@ Write the ownership down before dispatching:
 D="${COST_ROUTING_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/cost-routing}/state/dispatch"
 mkdir -p "$D"
 cat > "$D/${CLAUDE_SESSION_ID}.manifest" <<'EOF'
-builder   src/api/orders.ts src/api/orders.test.ts
-grunt     src/db/schema.sql
+builder:  src/api/orders.ts src/api/orders.test.ts
+grunt:    src/db/schema.sql
 EOF
 ```
 
@@ -95,7 +95,7 @@ If the guard still denies the dispatch, its message gives the exact manifest pat
 session: write the same lines there.
 
 Write it exactly this way, because the guard refuses a manifest in any other form: one
-line per worker, starting with the worker's name, then the files or folders it owns,
+line per task, starting with the worker's name and a colon, then the files or folders it owns,
 separated by spaces, as paths relative to the project. Paths use letters, digits and
 `. _ / @ + -` only: no absolute paths, no `..`, no patterns such as `src/*.ts`, no
 quotes, no line ranges. A folder owns everything inside it. Lines starting with `#`
